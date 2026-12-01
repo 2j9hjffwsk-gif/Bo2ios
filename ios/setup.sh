@@ -114,18 +114,18 @@ stage_source() {
 
 stage_deps() {
   mkdir -p "$ROOT/deps"; cd "$ROOT/deps"
-  if [ ! -f vpx-ios/libvpx.a ]; then
-    if [ ! -d libvpx-src ]; then
-      git init -q libvpx-src
-      git -C libvpx-src fetch --depth 1 https://github.com/webmproject/libvpx "$VPX"
-      git -C libvpx-src -c advice.detachedHead=false checkout -q --detach "$VPX"
+  if [ ! -f vpx-ios-$VPX/libvpx.a ]; then
+    if [ ! -d libvpx-src-$VPX ]; then
+      git init -q libvpx-src-$VPX
+      git -C libvpx-src-$VPX fetch --depth 1 https://github.com/webmproject/libvpx "$VPX"
+      git -C libvpx-src-$VPX -c advice.detachedHead=false checkout -q --detach "$VPX"
     fi
-    [ "$(git -C libvpx-src rev-parse HEAD)" = "$VPX" ] &&
-      [ -z "$(git -C libvpx-src status --porcelain)" ] || die "Unexpected libvpx source revision or local changes"
-    mkdir -p vpx-ios
-    (cd vpx-ios && ../libvpx-src/configure --target=arm64-darwin-gcc --disable-examples --disable-tools \
+    [ "$(git -C libvpx-src-$VPX rev-parse HEAD)" = "$VPX" ] &&
+      [ -z "$(git -C libvpx-src-$VPX status --porcelain)" ] || die "Unexpected libvpx source revision or local changes"
+    mkdir -p vpx-ios-$VPX
+    (cd vpx-ios-$VPX && ../libvpx-src-$VPX/configure --target=arm64-darwin-gcc --disable-examples --disable-tools \
         --disable-docs --disable-unit-tests --disable-vp8-encoder --disable-vp9-encoder >configure.log \
-      && make -j"$JOBS" >build.log 2>&1) || die "libvpx did not build; see $ROOT/deps/vpx-ios/build.log"
+      && make -j"$JOBS" >build.log 2>&1) || die "libvpx did not build; see $ROOT/deps/vpx-ios-$VPX/build.log"
   fi
   if [ ! -f tci-device/libunicorn.a ]; then
     if [ ! -d interpreter ]; then
@@ -146,7 +146,7 @@ stage_deps() {
     (cd hksc && ./configure --game=t6 --multi-plat --release >configure.log 2>&1 && make -j"$JOBS" >build.log 2>&1) \
       || die "Hksc did not build; see $ROOT/deps/hksc/build.log"
   fi
-  for lib in vpx-ios/libvpx.a tci-device/libunicorn.a; do
+  for lib in vpx-ios-$VPX/libvpx.a tci-device/libunicorn.a; do
     xcrun lipo -archs "$lib" | grep -qx arm64 || die "$lib is not an arm64 library"
   done
   say "deps ready"
@@ -193,7 +193,7 @@ stage_link() {
     say "linking $mode${options:+ ($options)}"
     rm -f "device/$mode/$mode.framework/Info.plist" "device/$mode/link-options"
     # shellcheck disable=SC2086
-    python3 -u "$HERE/link_mode.py" "$ROOT" "$mode" --vpx deps/vpx-ios/libvpx.a --unicorn deps/tci-device/libunicorn.a $options \
+    python3 -u "$HERE/link_mode.py" "$ROOT" "$mode" --vpx deps/vpx-ios-$VPX/libvpx.a --unicorn deps/tci-device/libunicorn.a $options \
       >"link-$mode.log" 2>&1 || die "$mode did not link; see $ROOT/link-$mode.log"
     echo "$options" >"device/$mode/link-options"
   done
