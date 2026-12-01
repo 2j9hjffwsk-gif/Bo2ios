@@ -1,10 +1,15 @@
 """Source-level regression cases for the private-server authentication protocol."""
 import secrets
+import socket
+import struct
 import unittest
 
 from private_auth import (MAX_PACKET, Reassembler, SequenceWindow, build_hello,
                           build_hello_response, derive_session_key, directional_keys,
                           open_frame, open_hello, open_hello_response, seal_packet)
+
+
+from usb_join_fallback import authenticate_game, request
 
 
 class PrivateAuthTests(unittest.TestCase):
@@ -34,6 +39,17 @@ class PrivateAuthTests(unittest.TestCase):
             open_frame(client_key, session_id, replay, frames[0])
         with self.assertRaises(ValueError):
             open_frame(server_key, session_id, SequenceWindow(), frames[0])
+
+    def test_usb_handoff_preserves_hello_and_stream_binding(self):
+        hello = build_hello(self.key, self.client_nonce, b"getinfo challenge")
+        token = secrets.token_hex(32).encode("ascii")
+        writer, reader = socket.socketpair()
+        with writer, reader:
+            writer.sendall(struct.pack("!HH", 24988, len(hello)) + hello + token)
+            self.assertEqual(request(reader), (24988, hello, token))
+            writer.sendall(token + b"\n" + b"first frame")
+            authenticate_game(reader, token)
+            self.assertEqual(reader.recv(11), b"first frame")
 
     def test_maximum_packet_round_trips(self):
         session_key = derive_session_key(self.key, self.client_nonce, self.server_nonce)
