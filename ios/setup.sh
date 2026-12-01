@@ -46,7 +46,7 @@ INPUTS=${BO2_INPUTS:-$HOME/.bo2-native/steam}
 MODES=${MODES:-sps mps zms}
 JOBS=${JOBS:-3}
 UPSTREAM=218dc8040956c0ec033eed02fe39866b7967892a   # bo2-mac v0.2.0-test.4
-VPX=v1.15.2
+VPX=d168454ecd099805c675d4a98c66f4891373302a  # libvpx v1.15.2
 TCI=e3f075a62742913bb734a55a474aec65c9e5745e          # github.com/1rhino2/unicorn-tci
 HKSC=afa5ace6b2d11891b094ca637ccc772b9ef4ea59         # github.com/Jake-NotTheMuss/hksc
 ONLINE=${ONLINE:-1}
@@ -115,7 +115,13 @@ stage_source() {
 stage_deps() {
   mkdir -p "$ROOT/deps"; cd "$ROOT/deps"
   if [ ! -f vpx-ios/libvpx.a ]; then
-    [ -d libvpx-src ] || git -c advice.detachedHead=false clone -q --depth 1 --branch $VPX https://github.com/webmproject/libvpx libvpx-src
+    if [ ! -d libvpx-src ]; then
+      git init -q libvpx-src
+      git -C libvpx-src fetch --depth 1 https://github.com/webmproject/libvpx "$VPX"
+      git -C libvpx-src -c advice.detachedHead=false checkout -q --detach "$VPX"
+    fi
+    [ "$(git -C libvpx-src rev-parse HEAD)" = "$VPX" ] &&
+      [ -z "$(git -C libvpx-src status --porcelain)" ] || die "Unexpected libvpx source revision or local changes"
     mkdir -p vpx-ios
     (cd vpx-ios && ../libvpx-src/configure --target=arm64-darwin-gcc --disable-examples --disable-tools \
         --disable-docs --disable-unit-tests --disable-vp8-encoder --disable-vp9-encoder >configure.log \
