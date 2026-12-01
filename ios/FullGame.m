@@ -9,6 +9,7 @@
 #include <sys/socket.h>
 #include <poll.h>
 #include <ifaddrs.h>
+#include <stdlib.h>
 #include <sys/stat.h>
 
 static NSDictionary<NSString *,NSString *> *AllModes(void) {
@@ -41,7 +42,20 @@ static NSDictionary *ServerInfo(const void *bytes, size_t length, NSString *nonc
     return [info[@"challenge"] isEqual:nonce] ? info : nil;
 }
 
-static NSDictionary *WiredServerInfo(uint16_t port, NSString *nonce) {
+static NSString *USBSessionToken(void) {
+    uint8_t bytes[32];
+    arc4random_buf(bytes,sizeof(bytes));
+    static const char hex[]="0123456789abcdef";
+    char token[sizeof(bytes)*2+1];
+    for (NSUInteger i=0; i<sizeof(bytes); i++) {
+        token[i*2]=hex[bytes[i]>>4];
+        token[i*2+1]=hex[bytes[i]&15];
+    }
+    token[sizeof(bytes)*2]=0;
+    return [NSString stringWithUTF8String:token];
+}
+
+static NSDictionary *WiredServerInfo(uint16_t port, NSString *nonce, NSString *token) {
     int listener=socket(AF_INET,SOCK_STREAM,0);
     if (listener<0) return nil;
     int one=1;
@@ -57,7 +71,7 @@ static NSDictionary *WiredServerInfo(uint16_t port, NSString *nonce) {
     struct timeval timeout={.tv_sec=3};
     setsockopt(client,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
     setsockopt(client,SOL_SOCKET,SO_NOSIGPIPE,&one,sizeof(one));
-    NSData *request=[[NSString stringWithFormat:@"%u %@\n",(unsigned)port,nonce] dataUsingEncoding:NSASCIIStringEncoding];
+    NSData *request=[[NSString stringWithFormat:@"%u %@ %@\n",(unsigned)port,nonce,token] dataUsingEncoding:NSASCIIStringEncoding];
     NSMutableData *reply=[NSMutableData new];
     if (send(client,request.bytes,request.length,0)==(ssize_t)request.length) {
         char buffer[2048];
@@ -278,6 +292,7 @@ static void EndRunLog(void) {
     BOOL _started;
     BOOL _checking;
     NSString *_server;
+    NSString *_usbToken;
     uint16_t _port;
     BOOL _wired;
 }
@@ -526,6 +541,7 @@ static void EndRunLog(void) {
         [query appendData:[[NSString stringWithFormat:@"getinfo %@",nonce] dataUsingEncoding:NSASCIIStringEncoding]];
         NSDictionary *info=nil;
         BOOL wired=NO;
+        NSString *usbToken=nil;
         if (fd >= 0 && !connect(fd,(struct sockaddr *)&peer,sizeof(peer))) {
             struct timeval timeout = {.tv_sec=1};
             setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
@@ -551,8 +567,10 @@ static void EndRunLog(void) {
         if (!info && [parts.firstObject isEqual:[NSBundle.mainBundle objectForInfoDictionaryKey:@"BO2PrivateServer"]]
             && (port==24985 || port==24988)) {
             dispatch_async(dispatch_get_main_queue(),^{self->_status.text=@"Checking the Mac USB connection…";});
-            info=WiredServerInfo((uint16_t)port,nonce);
+            usbToken=USBSessionToken();
+            info=WiredServerInfo((uint16_t)port,nonce,usbToken);
             wired=info!=nil;
+            if (!wired) usbToken=nil;
         }
         BOOL mp=[mode isEqualToString:@"mps"];
         BOOL compatible=[info[@"sessionmode"] isEqual:mp?@"0":@"1"] && [info[@"protocol"] isEqual:mp?@"2091":@"2089"] &&
@@ -564,6 +582,7 @@ static void EndRunLog(void) {
             if (!compatible) { self->_status.text=@"The server is not running a compatible match for this mode."; return; }
             [NSUserDefaults.standardUserDefaults setObject:[parts componentsJoinedByString:@":"] forKey:[@"BO2Server." stringByAppendingString:mode]];
             self->_server=parts.firstObject;
+            self->_usbToken=usbToken;
             self->_port=(uint16_t)port;
             self->_wired=wired;
             [self start:mode];
@@ -745,10 +764,10 @@ static void EndRunLog(void) {
         if (setenv("BO2_DW_TRANSPORT","online",1)) { _status.text=@"Could not select game networking."; return; }
     }
     if (_server) {
-        bool (*transport)(const char*,uint16_t,bool)=dlsym(handle,"bo2_pluto_start");
+        bool (*transport)(const char*,uint16_t,bool,const char*)=dlsym(handle,"bo2_pluto_start");
         void (*queue)(const char*)=dlsym(handle,"bo2_cmd_queue");
         void (*post)(uint32_t,uint32_t,uint32_t)=dlsym(handle,"ios_game_event");
-        if (!queue || !post || !transport || !transport(_server.UTF8String,_port,_wired)) {
+        if (!queue || !post || !transport || !transport(_server.UTF8String,_port,_wired,_usbToken.UTF8String)) {
             _status.text=@"Could not start the private server connection."; return;
         }
         BOOL mp=[mode isEqualToString:@"mps"];

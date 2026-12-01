@@ -4,23 +4,30 @@ from contextlib import closing
 from ipaddress import IPv4Address, IPv4Network
 import plistlib
 import re
+import secrets
 import select
 import socket
 import struct
 import time
 
 
-REQUEST = re.compile(rb"(24985|24988) ([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})\n")
+REQUEST = re.compile(rb"(24985|24988) ([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}) ([0-9a-f]{64})\n")
+REQUEST_SIZE = 108
 OOB = b"\xff" * 4
 PRIVATE_NETWORKS = tuple(map(IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
 
 
-def usb_target(mux):
+def usb_devices(mux):
     conn, response = mux({"MessageType": "ListDevices"})
     with closing(conn):
-        devices = [entry["DeviceID"] for entry in response["DeviceList"]
+        devices = [(entry["DeviceID"], entry["Properties"]["SerialNumber"])
+                   for entry in response["DeviceList"]
                    if entry["Properties"]["ConnectionType"] == "USB"]
-    return devices[0] if len(devices) == 1 else None
+    return devices
+
+
+def paired_target(devices, paired_device):
+    return devices[0] if len(devices) == 1 and devices[0][1] == paired_device else None
 
 
 def open_listener(mux, device, port):
@@ -36,12 +43,12 @@ def open_listener(mux, device, port):
 def request(control):
     data = bytearray()
     deadline = time.monotonic() + 2
-    while len(data) < 43:
+    while len(data) < REQUEST_SIZE:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
         control.settimeout(remaining)
-        part = control.recv(43 - len(data))
+        part = control.recv(REQUEST_SIZE - len(data))
         if not part:
             break
         data.extend(part)
@@ -50,7 +57,24 @@ def request(control):
     match = REQUEST.fullmatch(data)
     if not match:
         raise ValueError("Malformed fallback request")
-    return int(match[1]), match[2]
+    return int(match[1]), match[2], match[3]
+
+
+def authenticate_game(game, expected_token):
+    data = bytearray()
+    deadline = time.monotonic() + 90
+    while len(data) < 65:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        game.settimeout(remaining)
+        part = game.recv(65 - len(data))
+        if not part:
+            break
+        data.extend(part)
+    if len(data) != 65 or data[-1:] != b"\n" or not secrets.compare_digest(data[:-1], expected_token):
+        raise ValueError("Game stream session token did not match")
+    game.settimeout(2)
 
 
 def confirm(udp, nonce):
@@ -101,52 +125,58 @@ def verify(control, gateway):
     udp = socket.socket(type=socket.SOCK_DGRAM)
     try:
         with control:
-            port, nonce = request(control)
+            port, nonce, token = request(control)
             udp.connect((str(gateway), port))
             control.sendall(confirm(udp, nonce))
     except BaseException:
         udp.close()
         raise
-    return udp, port
+    return udp, port, token
 
 
-def serve(mux, gateway):
+def serve(mux, gateway, paired_device):
     prior = None
-    session = None  # [gateway socket, game port, deadline]
+    session = None  # gateway socket, game port, deadline, stable device ID and stream token
 
     def end_session(reason):
         nonlocal session
         if session:
-            session[0].close()
+            session["udp"].close()
             print("USB session ended:", reason, flush=True)
         session = None
 
-    print("USB Join fallback polling for a single wired target", flush=True)
+    print("USB Join fallback polling for the paired wired target", flush=True)
     while True:
         try:
-            device = usb_target(mux)
+            devices = usb_devices(mux)
+            target = paired_target(devices, paired_device)
+            device = target[0] if target is not None else None
             if (device is not None) != prior:
                 prior = device is not None
-                print("Wired target available" if prior else "Waiting for a single wired target", flush=True)
+                print("Paired wired target available" if prior else "Waiting for the paired wired target", flush=True)
+            if session and devices and (len(devices) != 1 or devices[0][1] != session["device"]):
+                end_session("wired target changed")
             control = open_listener(mux, device, 19469) if device is not None else None
             if control is not None:
                 # A fresh Join query always replaces the previous session.
                 end_session("new Join request")
-                udp, port = verify(control, gateway)
-                session = [udp, port, time.monotonic() + SESSION_GRACE]
+                udp, port, token = verify(control, gateway)
+                session = {"udp": udp, "port": port, "deadline": time.monotonic() + SESSION_GRACE,
+                           "device": target[1], "token": token}
                 print("Verified gateway, awaiting game", port, flush=True)
             elif session and device is not None:
                 # The same gateway socket is reused after a cable or stream drop,
-                # so the server keeps seeing one client address.
+                # but only for the paired device and the app session that verified it.
                 game = open_listener(mux, device, 19470)
                 if game is not None:
                     with game:
-                        print("USB game connected", session[1], flush=True)
+                        authenticate_game(game, session["token"])
+                        print("USB game connected", session["port"], flush=True)
                         try:
-                            pump(game, session[0])
+                            pump(game, session["udp"])
                         finally:
-                            session[2] = time.monotonic() + SESSION_GRACE
-                    print("USB game stream closed, waiting to reconnect", session[1], flush=True)
+                            session["deadline"] = time.monotonic() + SESSION_GRACE
+                    print("USB game stream closed, waiting to reconnect", session["port"], flush=True)
         except (ValueError, KeyError, struct.error, plistlib.InvalidFileException) as error:
             print("USB fallback:", error, flush=True)
             end_session("invalid data")
@@ -154,7 +184,7 @@ def serve(mux, gateway):
         except OSError as error:
             print("USB fallback:", error, flush=True)
             time.sleep(.5)
-        if session and time.monotonic() > session[2]:
+        if session and time.monotonic() > session["deadline"]:
             end_session("game did not reconnect")
         time.sleep(.15 if session else .2 if prior else 1)
 
@@ -162,9 +192,11 @@ def serve(mux, gateway):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("gateway", type=IPv4Address)
+    parser.add_argument("--device", required=True, metavar="UDID",
+                        help="stable usbmux SerialNumber of the trusted iPhone")
     args = parser.parse_args()
     if not any(args.gateway in network for network in PRIVATE_NETWORKS):
         parser.error("Supply the private IPv4 address of the BO2 gateway")
     from usb_mux import mux
     socket.setdefaulttimeout(2)
-    serve(mux, args.gateway)
+    serve(mux, args.gateway, args.device)

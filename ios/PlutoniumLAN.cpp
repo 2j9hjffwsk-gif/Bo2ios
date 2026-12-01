@@ -43,6 +43,7 @@ int channel=-1, listener=-1;
 bool usb=false, configured=false;
 in_addr peerIP{};
 uint16_t peerPort=0;
+std::string sessionToken;
 std::array<uint8_t,20> gamePeer{};
 Packet incoming, outgoing;
 Packet serverMap, nextPacket;
@@ -68,6 +69,9 @@ bool ready() {
     setsockopt(fd,SOL_SOCKET,SO_NOSIGPIPE,&yes,sizeof yes);
     // Game packets are small and frequent. Send each at once.
     setsockopt(fd,IPPROTO_TCP,TCP_NODELAY,&yes,sizeof yes);
+    // Authenticate every new byte stream before any framed game traffic.
+    outgoing.assign(sessionToken.begin(),sessionToken.end());
+    outgoing.push_back('\n');
     channel=fd;
     return true;
 }
@@ -188,6 +192,13 @@ bool privateConnectCommand(const State& s) {
     return true;
 }
 
+bool validSessionToken(const char *token) {
+    if(!token || strlen(token)!=64) return false;
+    for(size_t i=0;i<64;i++)
+        if(!((token[i]>='0' && token[i]<='9') || (token[i]>='a' && token[i]<='f'))) return false;
+    return true;
+}
+
 // r5369 writes NUL-terminated strings, then an empty string, after the
 // gamestate checksum. The retail reader expects section 6 immediately there.
 bool findSection6(uint32_t msg,uint64_t pos,uint32_t& section) {
@@ -239,10 +250,12 @@ Member tableValue(uint32_t table,const char *key) {
 }
 }
 
-extern "C" bool bo2_pluto_start(const char *ip,uint16_t port,bool useUSB) {
+extern "C" bool bo2_pluto_start(const char *ip,uint16_t port,bool useUSB,const char *token) {
     std::lock_guard<std::mutex> guard(lock);
-    if(configured || !ip || !port || inet_pton(AF_INET,ip,&peerIP)!=1) return false;
+    if(configured || !ip || !port || inet_pton(AF_INET,ip,&peerIP)!=1 ||
+       (useUSB && !validSessionToken(token))) return false;
     peerPort=port;usb=useUSB;
+    sessionToken=useUSB?token:"";
     sockaddr_in addr{};addr.sin_family=AF_INET;addr.sin_len=sizeof(addr);
     int fd=socket(AF_INET,useUSB?SOCK_STREAM:SOCK_DGRAM,0);
     if(!nonblocking(fd)){if(fd>=0)close(fd);return false;}

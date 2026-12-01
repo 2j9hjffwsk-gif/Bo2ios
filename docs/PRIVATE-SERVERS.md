@@ -42,15 +42,15 @@ The gateway permits eight concurrent relay channels and four new channels per se
 
 When packaging the app, pass `--private-server "$GATEWAY_IP"` (with `ios/setup.sh`, set `SERVER_IP="$GATEWAY_IP"`). Choose the private LAN IPv4 address that the Mac can use to reach the game server. In the separate Mac relay setup above, use the Mac gateway's Wi-Fi address and keep both relay processes running.
 
-Plug one trusted iPhone into the Mac, then start the USB helper on the Mac with the same address.
+Plug one trusted iPhone into the Mac. In Finder, select the phone and click its serial number to reveal and copy its UDID. Start the USB helper with that stable identifier and the same server address.
 
 ```sh
-python3 lan/usb_join_fallback.py "$GATEWAY_IP"
+python3 lan/usb_join_fallback.py "$GATEWAY_IP" --device "$IPHONE_UDID"
 ```
 
 In **Join Private Server**, use the configured address and the selected mode's standard port. The phone first sends a direct UDP query. If it times out, the phone opens a loopback control port and the helper uses the Mac's system usbmuxd service to forward the compatibility query. After a compatible reply, it forwards game packets over the cable. The launcher displays the selected transport while the match loads.
 
-If the cable or stream drops during a match, the helper keeps the verified session for two minutes and reconnects the game stream on the same gateway socket. The launcher sends the join command 65 seconds after the mode starts and repeats it up to twice if the client state has not changed; pass `-BO2ConnectDelay <seconds>` or `-BO2MenuKeyDelay <seconds>` as launch arguments to adjust the waits. The reconnect and retry paths have not yet been exercised on a device.
+The helper accepts control and game streams only from that UDID. The phone creates a fresh 256-bit token for each verified control request, and every game connection must present the same token. If the cable or stream drops during a match, the helper keeps the verified session for two minutes and lets the same phone reconnect on the same gateway socket; seeing a different USB device ends the session. The launcher sends the join command 65 seconds after the mode starts and repeats it up to twice if the client state has not changed; pass `-BO2ConnectDelay <seconds>` or `-BO2MenuKeyDelay <seconds>` as launch arguments to adjust the waits. The reconnect and retry paths have not yet been exercised on a device.
 
 On the tested iPhone, the direct Wi-Fi query timed out. The USB path returned the compatibility reply, established the game connection and loaded the map. The private server recorded the client joining.
 
