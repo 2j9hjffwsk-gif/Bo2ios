@@ -17,6 +17,111 @@
 #include <string.h>   // memset, memcpy
 #include "zstd_edu.h"
 
+// The educational decoder reports malformed input with longjmp. Track every
+// allocation made by the guarded entry point so its error path can reclaim
+// ownership uniformly, and cap decoder working memory independently of the
+// caller-provided output buffer.
+#define ZSTD_SAFE_ALLOCATION_LIMIT ((size_t)16 * 1024 * 1024)
+#define ZSTD_SAFE_INPUT_LIMIT ((size_t)4 * 1024 * 1024 + 64 * 1024)
+#define ZSTD_SAFE_OUTPUT_LIMIT ((size_t)4 * 1024 * 1024)
+
+typedef struct zstd_allocation_node_s {
+    void *pointer;
+    size_t size;
+    struct zstd_allocation_node_s *next;
+} zstd_allocation_node;
+
+typedef struct {
+    zstd_allocation_node *head;
+    size_t total;
+    size_t limit;
+} zstd_allocation_scope;
+
+static _Thread_local zstd_allocation_scope *g_zstd_allocation_scope;
+
+static zstd_allocation_scope *zstd_allocation_scope_create(size_t limit) {
+    zstd_allocation_scope *scope = calloc(1, sizeof(*scope));
+    if (scope) scope->limit = limit;
+    return scope;
+}
+
+static void zstd_allocation_scope_destroy(zstd_allocation_scope *scope) {
+    if (!scope) return;
+    zstd_allocation_node *node = scope->head;
+    while (node) {
+        zstd_allocation_node *next = node->next;
+        free(node->pointer);
+        free(node);
+        node = next;
+    }
+    free(scope);
+}
+
+static void *zstd_scoped_malloc(size_t size) {
+    zstd_allocation_scope *scope = g_zstd_allocation_scope;
+    if (scope && size > scope->limit - scope->total) return NULL;
+
+    void *pointer = malloc(size);
+    if (!pointer || !scope) return pointer;
+
+    zstd_allocation_node *node = malloc(sizeof(*node));
+    if (!node) {
+        free(pointer);
+        return NULL;
+    }
+    node->pointer = pointer;
+    node->size = size;
+    node->next = scope->head;
+    scope->head = node;
+    scope->total += size;
+    return pointer;
+}
+
+static void *zstd_scoped_calloc(size_t count, size_t size) {
+    if (count != 0 && size > SIZE_MAX / count) return NULL;
+    const size_t total = count * size;
+    zstd_allocation_scope *scope = g_zstd_allocation_scope;
+    if (scope && total > scope->limit - scope->total) return NULL;
+
+    void *pointer = calloc(count, size);
+    if (!pointer || !scope) return pointer;
+
+    zstd_allocation_node *node = malloc(sizeof(*node));
+    if (!node) {
+        free(pointer);
+        return NULL;
+    }
+    node->pointer = pointer;
+    node->size = total;
+    node->next = scope->head;
+    scope->head = node;
+    scope->total += total;
+    return pointer;
+}
+
+static void zstd_scoped_free(void *pointer) {
+    if (!pointer) return;
+    zstd_allocation_scope *scope = g_zstd_allocation_scope;
+    if (scope) {
+        zstd_allocation_node **cursor = &scope->head;
+        while (*cursor) {
+            if ((*cursor)->pointer == pointer) {
+                zstd_allocation_node *node = *cursor;
+                *cursor = node->next;
+                scope->total -= node->size;
+                free(node);
+                break;
+            }
+            cursor = &(*cursor)->next;
+        }
+    }
+    free(pointer);
+}
+
+#define malloc zstd_scoped_malloc
+#define calloc zstd_scoped_calloc
+#define free zstd_scoped_free
+
 
 /******* IMPORTANT CONSTANTS *********************************************/
 
@@ -2331,25 +2436,39 @@ static void FSE_free_dtable(FSE_dtable *const dtable) {
 
 /// Error-safe wrapper: returns decompressed size or (size_t)-1 instead of
 /// exiting the process on corrupt input.
-/// The jump target is one process-wide pointer, and depot chunks are
-/// decoded on several threads at once. An error in one decode must never
-/// longjmp into another thread's frame, so decodes through this wrapper are
-/// serialized. Allocations made before an error are not reclaimed; errors only
-/// occur for corrupt input, which the caller then rejects.
+/// The jump target is one process-wide pointer, and depot chunks are decoded
+/// on several threads at once. An error in one decode must never longjmp into
+/// another thread's frame, so decodes through this wrapper are serialized.
+/// Its allocation scope releases all decoder-owned memory on either outcome.
 #include <pthread.h>
 static pthread_mutex_t g_zstd_safe_lock = PTHREAD_MUTEX_INITIALIZER;
 size_t zstd_safe_decompress(void *dst, size_t dst_len,
                             const void *src, size_t src_len) {
+    if (!dst || !src || dst_len == 0 || dst_len > ZSTD_SAFE_OUTPUT_LIMIT ||
+        src_len == 0 || src_len > ZSTD_SAFE_INPUT_LIMIT) {
+        return (size_t)-1;
+    }
     pthread_mutex_lock(&g_zstd_safe_lock);
+    zstd_allocation_scope *scope =
+        zstd_allocation_scope_create(ZSTD_SAFE_ALLOCATION_LIMIT);
+    if (!scope) {
+        pthread_mutex_unlock(&g_zstd_safe_lock);
+        return (size_t)-1;
+    }
+    g_zstd_allocation_scope = scope;
     jmp_buf jb;
     g_zstd_err_jmp = &jb;
     if (setjmp(jb) != 0) {
         g_zstd_err_jmp = NULL;
+        g_zstd_allocation_scope = NULL;
+        zstd_allocation_scope_destroy(scope);
         pthread_mutex_unlock(&g_zstd_safe_lock);
         return (size_t)-1;
     }
     size_t r = ZSTD_decompress(dst, dst_len, src, src_len);
     g_zstd_err_jmp = NULL;
+    g_zstd_allocation_scope = NULL;
+    zstd_allocation_scope_destroy(scope);
     pthread_mutex_unlock(&g_zstd_safe_lock);
     return r;
 }

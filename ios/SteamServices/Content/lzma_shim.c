@@ -6,6 +6,7 @@
 // author's permission (see docs/STEAM_SIGNIN.md, "Provenance").
 
 #include "lzma_shim.h"
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -32,16 +33,33 @@ extern int lzma_alone_decoder(lzma_stream_shim *strm, uint64_t memlimit);
 extern int lzma_code(lzma_stream_shim *strm, int action); // LZMA_FINISH = 3
 extern void lzma_end(lzma_stream_shim *strm);
 
+#define LZMA_DECODER_MEMORY_LIMIT ((uint64_t)64 * 1024 * 1024)
+#define LZMA_INPUT_LIMIT ((size_t)64 * 1024 * 1024 + 64 * 1024)
+#define LZMA_OUTPUT_LIMIT ((size_t)64 * 1024 * 1024)
+static pthread_mutex_t g_lzma_decode_lock = PTHREAD_MUTEX_INITIALIZER;
+
 int lzma_shim_decode(const uint8_t *props, size_t props_size,
                      const uint8_t *in, size_t in_size,
                      uint8_t *out, size_t out_size,
                      size_t *out_produced) {
-    if (props_size != 5) return 9; // LZMA_OPTIONS_ERROR
+    if (out_produced) *out_produced = 0;
+    if (!props || props_size != 5 || (!in && in_size != 0) ||
+        (!out && out_size != 0) || in_size > LZMA_INPUT_LIMIT ||
+        out_size > LZMA_OUTPUT_LIMIT || in_size > SIZE_MAX - 13) {
+        return 9; // LZMA_OPTIONS_ERROR
+    }
+
+    // Several chunk tasks may decode concurrently. Serialize liblzma so its
+    // finite per-stream budget is also a finite process-wide working set.
+    pthread_mutex_lock(&g_lzma_decode_lock);
 
     // Synthesize .lzma alone stream: props(5) + uncompressed size (8 LE) + data
     size_t buf_size = 13 + in_size;
     uint8_t *buf = malloc(buf_size);
-    if (!buf) return 5; // LZMA_MEM_ERROR
+    if (!buf) {
+        pthread_mutex_unlock(&g_lzma_decode_lock);
+        return 5; // LZMA_MEM_ERROR
+    }
     memcpy(buf, props, 5);
     uint64_t sz = out_size;
     for (int i = 0; i < 8; i++) buf[5 + i] = (uint8_t)(sz >> (8 * i));
@@ -49,7 +67,7 @@ int lzma_shim_decode(const uint8_t *props, size_t props_size,
 
     lzma_stream_shim strm;
     memset(&strm, 0, sizeof(strm));
-    int ret = lzma_alone_decoder(&strm, UINT64_MAX);
+    int ret = lzma_alone_decoder(&strm, LZMA_DECODER_MEMORY_LIMIT);
     if (ret == 0) {
         strm.next_in = buf;
         strm.avail_in = buf_size;
@@ -64,8 +82,11 @@ int lzma_shim_decode(const uint8_t *props, size_t props_size,
             // did (truncated or corrupt chunk). It is not a successful decode.
             ret = 10; // LZMA_BUF_ERROR
         }
-        lzma_end(&strm);
     }
+    // liblzma permits lzma_end after any decoder initialization result and may
+    // have allocated state before reporting an options or memory-limit error.
+    lzma_end(&strm);
     free(buf);
+    pthread_mutex_unlock(&g_lzma_decode_lock);
     return ret;
 }

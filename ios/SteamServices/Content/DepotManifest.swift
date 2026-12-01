@@ -13,6 +13,11 @@ struct DepotManifest {
     /// EDepotFileFlag.CustomExecutable: a file Valve's client customizes per user before it runs.
     static let customExecutableFlag: UInt32 = 0x80
     private static let payloadMagic: UInt32 = 0x71F617D0
+    /// Cardinality budgets keep a bounded manifest from expanding into an
+    /// unbounded number of Swift collection elements while retaining ample
+    /// room for large depots.
+    private static let maximumFileEntries = 100_000
+    private static let maximumChunkEntries = 250_000
     let depotID: UInt32
     let manifestGID: UInt64
     let creationTime: UInt32
@@ -49,8 +54,8 @@ struct DepotManifest {
     /// filenames may be base64(AES-CBC depot-key) — pass depotKey to decode them.
     static func parse(depotID: UInt32, manifestGID: UInt64, data: Data, depotKey: Data? = nil) throws -> DepotManifest {
         let data = Data(data) // Normalize indices before constructing validated ranges.
-        guard data.count >= 4 else {
-            throw SteamError.manifestFetchFailed("Manifest data too small")
+        guard data.count >= 4, data.count <= ContentDecryptor.maximumManifestBytes else {
+            throw SteamError.manifestFetchFailed("Manifest data is outside the byte limit")
         }
 
         // ContentManifestPayload starts with tag 0x0a (field 1, length-delimited).
@@ -112,23 +117,30 @@ struct DepotManifest {
         var decoder = ProtobufDecoder(data)
         var totalUncompressed: UInt64 = 0
         var totalCompressed: UInt64 = 0
+        var fileCount = 0
+        var chunkCount = 0
 
         while let tag = try decoder.readTag() {
             switch tag.fieldNumber {
             case 1: // FileMapping
+                guard fileCount < maximumFileEntries else {
+                    throw SteamError.manifestFetchFailed("Manifest has too many files")
+                }
+                fileCount += 1
                 let fileData = try decoder.readBytes()
-                if let entry = try parseFileEntry(from: fileData, depotKey: depotKey) {
-                    let (nextUncompressed, uncompressedOverflow) = totalUncompressed.addingReportingOverflow(entry.size)
+                if let entry = try parseFileEntry(from: fileData, depotKey: depotKey,
+                                                  chunkCount: &chunkCount) {
+                    let (newUncompressed, uncompressedOverflow) = totalUncompressed.addingReportingOverflow(entry.size)
                     guard !uncompressedOverflow else {
                         throw SteamError.manifestFetchFailed("Manifest file sizes overflow")
                     }
-                    totalUncompressed = nextUncompressed
+                    totalUncompressed = newUncompressed
                     for chunk in entry.chunks {
-                        let (nextCompressed, compressedOverflow) = totalCompressed.addingReportingOverflow(UInt64(chunk.compressedSize))
+                        let (newCompressed, compressedOverflow) = totalCompressed.addingReportingOverflow(UInt64(chunk.compressedSize))
                         guard !compressedOverflow else {
                             throw SteamError.manifestFetchFailed("Manifest chunk sizes overflow")
                         }
-                        totalCompressed = nextCompressed
+                        totalCompressed = newCompressed
                     }
                     manifest.files.append(entry)
                 }
@@ -164,7 +176,8 @@ struct DepotManifest {
         return decoded
     }
 
-    private static func parseFileEntry(from data: Data, depotKey: Data?) throws -> FileEntry? {
+    private static func parseFileEntry(from data: Data, depotKey: Data?,
+                                       chunkCount: inout Int) throws -> FileEntry? {
         var decoder = ProtobufDecoder(data)
         var filename = ""
         var size: UInt64 = 0
@@ -182,6 +195,10 @@ struct DepotManifest {
                 }
                 flags = exact
             case 6: // ChunkData
+                guard chunkCount < maximumChunkEntries else {
+                    throw SteamError.manifestFetchFailed("Manifest has too many chunks")
+                }
+                chunkCount += 1
                 let chunkData = try decoder.readBytes()
                 chunks.append(try parseChunkEntry(from: chunkData))
             default: try decoder.skip(wireType: tag.wireType)
@@ -189,6 +206,15 @@ struct DepotManifest {
         }
 
         guard !filename.isEmpty else { return nil }
+        guard size <= UInt64(Int64.max) else {
+            throw SteamError.manifestFetchFailed("Manifest file size exceeds the platform limit")
+        }
+        for chunk in chunks {
+            let length = UInt64(chunk.uncompressedSize)
+            guard chunk.offset <= size, length <= size - chunk.offset else {
+                throw SteamError.manifestFetchFailed("Manifest chunk extends past its file")
+            }
+        }
 
         let decoded = decryptFilename(filename, depotKey: depotKey)
         // Normalize path separators (Steam uses backslashes)
@@ -231,13 +257,13 @@ struct DepotManifest {
             }
         }
 
-        let maximumChunkSize = UInt64(ContentDecryptor.maximumChunkBytes)
-        guard sha.count == 20 else {
-            throw SteamError.manifestFetchFailed("Invalid chunk hash")
-        }
-        guard uncompressedSize > 0, UInt64(uncompressedSize) <= maximumChunkSize,
-              compressedSize > 0, UInt64(compressedSize) <= maximumChunkSize else {
-            throw SteamError.manifestFetchFailed("Invalid chunk size")
+        
+        guard sha.count == 20,
+              uncompressedSize > 0,
+              uncompressedSize <= UInt32(ContentDecryptor.maximumChunkBytes),
+              compressedSize > 0,
+              compressedSize <= UInt32(ContentDecryptor.maximumCompressedChunkBytes) else {
+            throw SteamError.manifestFetchFailed("Manifest chunk metadata exceeds the resource limits")
         }
 
         return ChunkEntry(
