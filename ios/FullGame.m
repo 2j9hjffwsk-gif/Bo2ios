@@ -11,6 +11,61 @@
 #include <ifaddrs.h>
 #include <stdlib.h>
 #include <sys/stat.h>
+#include <CommonCrypto/CommonHMAC.h>
+
+static const uint8_t PrivateAuthMagic[8] = {'B','O','2','A','U','T','H','1'};
+static const uint8_t PrivateHello = 1, PrivateHelloResponse = 2;
+static const NSUInteger PrivateKeySize = 32, PrivateNonceSize = 32, PrivateTagSize = 32;
+static const NSUInteger PrivateMaxPacket = 65507;
+
+static NSData *PrivateHMAC(NSData *key, NSData *body) {
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    CCHmac(kCCHmacAlgSHA256,key.bytes,key.length,body.bytes,body.length,digest);
+    return [NSData dataWithBytes:digest length:sizeof(digest)];
+}
+
+static BOOL PrivateEqual(NSData *a, NSData *b) {
+    if (a.length != b.length) return NO;
+    const uint8_t *left=a.bytes,*right=b.bytes;
+    uint8_t different=0;
+    for (NSUInteger i=0;i<a.length;i++) different|=left[i]^right[i];
+    return different==0;
+}
+
+static NSData *PrivatePairingKey(NSString *text) {
+    NSString *hex=[text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (hex.length != PrivateKeySize*2) return nil;
+    NSMutableData *key=[NSMutableData dataWithLength:PrivateKeySize];
+    uint8_t *bytes=key.mutableBytes;
+    for (NSUInteger i=0;i<PrivateKeySize;i++) {
+        unichar high=[hex characterAtIndex:i*2],low=[hex characterAtIndex:i*2+1];
+        int a=high>='0'&&high<='9'?high-'0':high>='a'&&high<='f'?high-'a'+10:high>='A'&&high<='F'?high-'A'+10:-1;
+        int b=low>='0'&&low<='9'?low-'0':low>='a'&&low<='f'?low-'a'+10:low>='A'&&low<='F'?low-'A'+10:-1;
+        if (a<0 || b<0) return nil;
+        bytes[i]=(uint8_t)((a<<4)|b);
+    }
+    return key;
+}
+
+static NSData *PrivateRandom(NSUInteger length) {
+    NSMutableData *data=[NSMutableData dataWithLength:length];
+    arc4random_buf(data.mutableBytes,length);
+    return data;
+}
+
+static NSData *PrivateHelloPacket(NSData *key, NSData *clientNonce, NSData *payload) {
+    const NSUInteger header=8+1+PrivateNonceSize+2;
+    if (key.length!=PrivateKeySize || clientNonce.length!=PrivateNonceSize ||
+        !payload.length || payload.length>PrivateMaxPacket-header-PrivateTagSize) return nil;
+    NSMutableData *packet=[NSMutableData dataWithBytes:PrivateAuthMagic length:sizeof(PrivateAuthMagic)];
+    [packet appendBytes:&PrivateHello length:1];
+    [packet appendData:clientNonce];
+    uint16_t length=htons((uint16_t)payload.length);
+    [packet appendBytes:&length length:sizeof(length)];
+    [packet appendData:payload];
+    [packet appendData:PrivateHMAC(key,packet)];
+    return packet;
+}
 
 static NSDictionary<NSString *,NSString *> *AllModes(void) {
     return @{@"sps":@"Campaign", @"mps":@"Multiplayer", @"zms":@"Zombies"};
@@ -55,7 +110,46 @@ static NSString *USBSessionToken(void) {
     return [NSString stringWithUTF8String:token];
 }
 
-static NSDictionary *WiredServerInfo(uint16_t port, NSString *nonce, NSString *token) {
+static NSDictionary *AuthenticatedServerInfo(NSData *packet, NSData *key, NSData *clientNonce, NSString *nonce) {
+    const NSUInteger header=8+1+PrivateNonceSize+PrivateNonceSize+2;
+    if (key.length!=PrivateKeySize || clientNonce.length!=PrivateNonceSize ||
+        packet.length<header+PrivateTagSize) return nil;
+    const uint8_t *bytes=packet.bytes;
+    if (memcmp(bytes,PrivateAuthMagic,sizeof(PrivateAuthMagic)) || bytes[8]!=PrivateHelloResponse ||
+        memcmp(bytes+9,clientNonce.bytes,PrivateNonceSize)) return nil;
+    NSUInteger payloadLength=(NSUInteger(bytes[header-2])<<8)|bytes[header-1];
+    if (!payloadLength || packet.length!=header+payloadLength+PrivateTagSize) return nil;
+    NSData *body=[packet subdataWithRange:NSMakeRange(0,packet.length-PrivateTagSize)];
+    NSData *tag=[packet subdataWithRange:NSMakeRange(packet.length-PrivateTagSize,PrivateTagSize)];
+    if (!PrivateEqual(PrivateHMAC(key,body),tag)) return nil;
+    NSData *payload=[packet subdataWithRange:NSMakeRange(header,payloadLength)];
+    NSDictionary *parsed=ServerInfo(payload.bytes,payload.length,nonce);
+    if (!parsed) return nil;
+    NSData *serverNonce=[packet subdataWithRange:NSMakeRange(9+PrivateNonceSize,PrivateNonceSize)];
+    static const char label[]="BO2 private session v1";
+    NSMutableData *material=[NSMutableData dataWithBytes:label length:sizeof(label)-1];
+    [material appendData:clientNonce];
+    [material appendData:serverNonce];
+    NSMutableDictionary *info=[parsed mutableCopy];
+    info[@"_sessionKey"]=PrivateHMAC(key,material);
+    info[@"_sessionID"]=[serverNonce subdataWithRange:NSMakeRange(0,16)];
+    return info;
+}
+
+static BOOL SendAll(int fd, NSData *data) {
+    const uint8_t *bytes=data.bytes;
+    NSUInteger sent=0;
+    while (sent<data.length) {
+        ssize_t n=send(fd,bytes+sent,data.length-sent,0);
+        if (n<0 && errno==EINTR) continue;
+        if (n<=0) return NO;
+        sent+=(NSUInteger)n;
+    }
+    return YES;
+}
+
+static NSDictionary *WiredServerInfo(uint16_t port, NSData *query, NSData *key,
+                                     NSData *clientNonce, NSString *nonce, NSString *token) {
     int listener=socket(AF_INET,SOCK_STREAM,0);
     if (listener<0) return nil;
     int one=1;
@@ -71,18 +165,22 @@ static NSDictionary *WiredServerInfo(uint16_t port, NSString *nonce, NSString *t
     struct timeval timeout={.tv_sec=3};
     setsockopt(client,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
     setsockopt(client,SOL_SOCKET,SO_NOSIGPIPE,&one,sizeof(one));
-    NSData *request=[[NSString stringWithFormat:@"%u %@ %@\n",(unsigned)port,nonce,token] dataUsingEncoding:NSASCIIStringEncoding];
+    if (query.length>UINT16_MAX) { close(client); return nil; }
+    uint16_t fields[2]={htons(port),htons((uint16_t)query.length)};
+    NSMutableData *request=[NSMutableData dataWithBytes:fields length:sizeof(fields)];
+    [request appendData:query];
+    [request appendData:[token dataUsingEncoding:NSASCIIStringEncoding]];
     NSMutableData *reply=[NSMutableData new];
-    if (send(client,request.bytes,request.length,0)==(ssize_t)request.length) {
+    if (SendAll(client,request)) {
         char buffer[2048];
-        while (reply.length<8192) {
-            ssize_t n=recv(client,buffer,sizeof(buffer),0);
+        while (reply.length<PrivateMaxPacket) {
+            ssize_t n=recv(client,buffer,MIN(sizeof(buffer),PrivateMaxPacket-reply.length),0);
             if (n<=0) break;
             [reply appendBytes:buffer length:n];
         }
     }
     close(client);
-    return ServerInfo(reply.bytes,reply.length,nonce);
+    return AuthenticatedServerInfo(reply,key,clientNonce,nonce);
 }
 
 // Launch arguments such as "-BO2ConnectDelay 80" override the default waits.
@@ -295,6 +393,8 @@ static void EndRunLog(void) {
     NSString *_usbToken;
     uint16_t _port;
     BOOL _wired;
+    NSData *_privateSessionKey;
+    NSData *_privateSessionID;
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -501,16 +601,23 @@ static void EndRunLog(void) {
         NSString *title = [mode isEqualToString:@"mps"] ? @"Aftermath · Multiplayer" : @"TranZit · Zombies";
         [list addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){
             UIAlertController *edit = [UIAlertController alertControllerWithTitle:title
-                message:@"Enter the private server’s IPv4 address and port." preferredStyle:UIAlertControllerStyleAlert];
+                message:@"Enter the private server’s IPv4 address, port and pairing key."
+                preferredStyle:UIAlertControllerStyleAlert];
             [edit addTextFieldWithConfigurationHandler:^(UITextField *field){
                 field.text = [self savedAddress:mode];
                 field.placeholder = @"address:port";
                 field.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
                 field.autocorrectionType = UITextAutocorrectionTypeNo;
             }];
+            [edit addTextFieldWithConfigurationHandler:^(UITextField *field){
+                field.placeholder = @"64-character pairing key";
+                field.secureTextEntry = YES;
+                field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+                field.autocorrectionType = UITextAutocorrectionTypeNo;
+            }];
             [edit addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
             [edit addAction:[UIAlertAction actionWithTitle:@"Join" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a){
-                [self join:mode address:edit.textFields.firstObject.text];
+                [self join:mode address:edit.textFields.firstObject.text pairingKey:edit.textFields.lastObject.text];
             }]];
             [self presentViewController:edit animated:YES completion:nil];
         }]];
@@ -518,7 +625,7 @@ static void EndRunLog(void) {
     [list addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:list animated:YES completion:nil];
 }
-- (void)join:(NSString *)mode address:(NSString *)input {
+- (void)join:(NSString *)mode address:(NSString *)input pairingKey:(NSString *)pairingText {
     if (_checking || _started || _installer) return;
     NSArray<NSString *> *parts = [[input stringByTrimmingCharactersInSet:
         NSCharacterSet.whitespaceAndNewlineCharacterSet] componentsSeparatedByString:@":"];
@@ -530,6 +637,11 @@ static void EndRunLog(void) {
         _status.text = @"Enter an IPv4 address and a port from 1 to 65535.";
         return;
     }
+    NSData *pairingKey=PrivatePairingKey(pairingText);
+    if (!pairingKey) {
+        _status.text = @"Enter the server’s 64-character pairing key.";
+        return;
+    }
     _checking = YES;
     _status.text = @"Checking the private server…";
     NSLog(@"Checking private %@ server",Modes()[mode]);
@@ -537,8 +649,10 @@ static void EndRunLog(void) {
         int fd = socket(AF_INET,SOCK_DGRAM,0);
         struct sockaddr_in peer = {.sin_len=sizeof(peer),.sin_family=AF_INET,.sin_addr=ip,.sin_port=htons((uint16_t)port)};
         NSString *nonce = NSUUID.UUID.UUIDString;
-        NSMutableData *query = [NSMutableData dataWithBytes:"\xff\xff\xff\xff" length:4];
-        [query appendData:[[NSString stringWithFormat:@"getinfo %@",nonce] dataUsingEncoding:NSASCIIStringEncoding]];
+        NSMutableData *payload = [NSMutableData dataWithBytes:"\xff\xff\xff\xff" length:4];
+        [payload appendData:[[NSString stringWithFormat:@"getinfo %@",nonce] dataUsingEncoding:NSASCIIStringEncoding]];
+        NSData *clientNonce=PrivateRandom(PrivateNonceSize);
+        NSData *query=PrivateHelloPacket(pairingKey,clientNonce,payload);
         NSDictionary *info=nil;
         BOOL wired=NO;
         NSString *usbToken=nil;
@@ -547,9 +661,10 @@ static void EndRunLog(void) {
             setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
             for (int i=0; i<6 && !info; i++) {
                 if (send(fd,query.bytes,query.length,0)<0) { usleep(250000); continue; }
-                char buffer[8192];
+                char buffer[65507];
                 ssize_t n=recv(fd,buffer,sizeof(buffer),0);
-                if (n>0) info=ServerInfo(buffer,(size_t)n,nonce);
+                if (n>0) info=AuthenticatedServerInfo([NSData dataWithBytes:buffer length:(NSUInteger)n],
+                                                       pairingKey,clientNonce,nonce);
             }
         }
         if (!info) {
@@ -568,7 +683,11 @@ static void EndRunLog(void) {
             && (port==24985 || port==24988)) {
             dispatch_async(dispatch_get_main_queue(),^{self->_status.text=@"Checking the Mac USB connection…";});
             usbToken=USBSessionToken();
-            info=WiredServerInfo((uint16_t)port,nonce,usbToken);
+            // The fallback is a separate join attempt, so it receives a fresh
+            // client nonce instead of replaying the direct transport's hello.
+            clientNonce=PrivateRandom(PrivateNonceSize);
+            query=PrivateHelloPacket(pairingKey,clientNonce,payload);
+            info=WiredServerInfo((uint16_t)port,query,pairingKey,clientNonce,nonce,usbToken);
             wired=info!=nil;
             if (!wired) usbToken=nil;
         }
@@ -585,6 +704,8 @@ static void EndRunLog(void) {
             self->_usbToken=usbToken;
             self->_port=(uint16_t)port;
             self->_wired=wired;
+            self->_privateSessionKey=info[@"_sessionKey"];
+            self->_privateSessionID=info[@"_sessionID"];
             [self start:mode];
         });
     });
@@ -592,6 +713,8 @@ static void EndRunLog(void) {
 - (void)choose:(UIButton *)sender {
     if (_checking) return;
     _server=nil;
+    _privateSessionKey=nil;
+    _privateSessionID=nil;
     NSString *mode = sender.accessibilityIdentifier;
     if ([mode isEqualToString:@"mps"] || [mode isEqualToString:@"zms"]) {
         UIAlertController *menu=[UIAlertController alertControllerWithTitle:Modes()[mode] message:nil preferredStyle:UIAlertControllerStyleAlert];
@@ -700,6 +823,8 @@ static void EndRunLog(void) {
     NSDictionary *receipt = receiptURL ? [NSDictionary dictionaryWithContentsOfURL:receiptURL] : nil;
     _checking = YES;
     _server = nil;
+    _privateSessionKey = nil;
+    _privateSessionID = nil;
     _status.text = @"Connecting to Steam…";
     [BO2SteamRuntime prepareMode:mode assets:assets legacySteamID:[receipt[@"account"] unsignedLongLongValue]
         completion:^(BO2SteamLaunch *launch, NSError *failure) {
@@ -764,10 +889,12 @@ static void EndRunLog(void) {
         if (setenv("BO2_DW_TRANSPORT","online",1)) { _status.text=@"Could not select game networking."; return; }
     }
     if (_server) {
-        bool (*transport)(const char*,uint16_t,bool,const char*)=dlsym(handle,"bo2_pluto_start");
+        bool (*transport)(const char*,uint16_t,bool,const uint8_t*,const uint8_t*,const char*)=dlsym(handle,"bo2_pluto_start");
         void (*queue)(const char*)=dlsym(handle,"bo2_cmd_queue");
         void (*post)(uint32_t,uint32_t,uint32_t)=dlsym(handle,"ios_game_event");
-        if (!queue || !post || !transport || !transport(_server.UTF8String,_port,_wired,_usbToken.UTF8String)) {
+        if (_privateSessionKey.length!=PrivateKeySize || _privateSessionID.length!=16 ||
+            !queue || !post || !transport || !transport(_server.UTF8String,_port,_wired,
+                _privateSessionKey.bytes,_privateSessionID.bytes,_usbToken.UTF8String)) {
             _status.text=@"Could not start the private server connection."; return;
         }
         BOOL mp=[mode isEqualToString:@"mps"];

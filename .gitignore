@@ -63,7 +63,9 @@
 !/ios/steam_receipt.py
 !/lan/
 !/lan/lan_tunnel.py
+!/lan/private_auth.py
 !/lan/serve_private.py
+!/lan/test_private_auth.py
 !/lan/verify_pair.py
 !/lan/verify_tranzit.py
 !/lan/usb_join_fallback.py

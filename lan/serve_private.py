@@ -3,7 +3,10 @@ import argparse
 from ipaddress import IPv4Address, IPv4Network
 import os
 from pathlib import Path
+import secrets
 import subprocess
+
+from private_auth import serve
 
 
 LAN = tuple(map(IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
@@ -31,13 +34,23 @@ def main():
                ["+set", "ui_zm_gamemodegroup", "zclassic", "+set", "ui_gametype", "zclassic",
                 "+set", "ui_zm_mapstartlocation", "transit", "+set", "g_gametype", "zclassic",
                 "+map", "zm_transit"])
+    public_port = 24985 if mp else 24988
+    upstream_port = public_port + 1000
     argv = [str(executable), "t6mp" if mp else "t6zm",
-            str(root / "game"), "-lan", "-dedicated", "+set", "net_ip", str(args.address),
-            "+set", "net_port", "24985" if mp else "24988", *options]
+            str(root / "game"), "-lan", "-dedicated", "+set", "net_ip", "127.0.0.1",
+            "+set", "net_port", str(upstream_port), *options]
+    # The unmodified game server is reachable only on loopback. The public port
+    # accepts nonce-bound authenticated envelopes and forwards verified packets.
+    pairing_key = secrets.token_bytes(32)
     with (root / (args.mode + "-private-server.log")).open("wb") as log:
         proc = subprocess.Popen(argv, cwd=distro, env={**os.environ, "LOCALAPPDATA": str(root)},
                                 creationflags=subprocess.CREATE_NO_WINDOW, stdout=log, stderr=subprocess.STDOUT)
     print(f"{args.mode} server PID {proc.pid}", flush=True)
+    print(f"Pairing key: {pairing_key.hex()}", flush=True)
+    try:
+        serve(args.address, public_port, upstream_port, pairing_key)
+    finally:
+        proc.terminate()
 
 
 if __name__ == "__main__":

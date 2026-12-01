@@ -10,10 +10,10 @@ import socket
 import struct
 import time
 
+from private_auth import HELLO_RESPONSE, MAGIC, MAX_PACKET, hello_client_nonce
 
-REQUEST = re.compile(rb"(24985|24988) ([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}) ([0-9a-f]{64})\n")
-REQUEST_SIZE = 108
-OOB = b"\xff" * 4
+
+REQUEST = struct.Struct("!HH")  # game port, authenticated hello length
 PRIVATE_NETWORKS = tuple(map(IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
 
 
@@ -41,23 +41,30 @@ def open_listener(mux, device, port):
 
 
 def request(control):
-    data = bytearray()
     deadline = time.monotonic() + 2
-    while len(data) < REQUEST_SIZE:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        control.settimeout(remaining)
-        part = control.recv(REQUEST_SIZE - len(data))
-        if not part:
-            break
-        data.extend(part)
-        if b"\n" in data:
-            break
-    match = REQUEST.fullmatch(data)
-    if not match:
+
+    def read_exact(size):
+        data = bytearray()
+        while len(data) < size:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Incomplete fallback request")
+            control.settimeout(remaining)
+            part = control.recv(size - len(data))
+            if not part:
+                raise ValueError("Incomplete fallback request")
+            data.extend(part)
+        return bytes(data)
+
+    port, size = REQUEST.unpack(read_exact(REQUEST.size))
+    if port not in (24985, 24988) or not 0 < size <= MAX_PACKET:
         raise ValueError("Malformed fallback request")
-    return int(match[1]), match[2], match[3]
+    hello = read_exact(size)
+    hello_client_nonce(hello)
+    token = read_exact(64)
+    if not re.fullmatch(rb"[0-9a-f]{64}", token):
+        raise ValueError("Malformed game session token")
+    return port, hello, token
 
 
 def authenticate_game(game, expected_token):
@@ -77,19 +84,19 @@ def authenticate_game(game, expected_token):
     game.settimeout(2)
 
 
-def confirm(udp, nonce):
+def confirm(udp, hello):
+    client_nonce = hello_client_nonce(hello)
     udp.settimeout(.45)
     for _ in range(3):
-        udp.send(OOB + b"getinfo " + nonce)
+        udp.send(hello)
         try:
-            packet = udp.recv(65535)
+            packet = udp.recv(MAX_PACKET)
         except socket.timeout:
             continue
-        fields = packet.split(b"\\")
-        info = dict(zip(fields[1::2], fields[2::2]))
-        if packet.startswith(OOB + b"infoResponse\n") and info.get(b"challenge") == nonce:
+        if (packet.startswith(MAGIC + bytes((HELLO_RESPONSE,)) + client_nonce) and
+                len(packet) <= MAX_PACKET):
             return packet
-    raise TimeoutError("No matching private gateway response")
+    raise TimeoutError("No matching authenticated gateway response")
 
 
 def pump(game, udp):
@@ -105,14 +112,14 @@ def pump(game, udp):
             buffered.extend(part)
             while len(buffered) >= 2:
                 size, = struct.unpack_from("!H", buffered)
-                if not 0 < size <= 65507:
+                if not 0 < size <= MAX_PACKET:
                     raise ValueError("Malformed game frame")
                 if len(buffered) < size + 2:
                     break
                 udp.send(buffered[2:2 + size])
                 del buffered[:2 + size]
         if udp in ready:
-            reply = udp.recv(65535)
+            reply = udp.recv(MAX_PACKET)
             if reply:
                 game.sendall(struct.pack("!H", len(reply)) + reply)
 
@@ -121,13 +128,13 @@ SESSION_GRACE = 120  # seconds a verified session waits for the game stream to r
 
 
 def verify(control, gateway):
-    """Answer one Join query and return the gateway socket it was verified on."""
+    """Forward one Join query and retain its gateway socket for authenticated game frames."""
     udp = socket.socket(type=socket.SOCK_DGRAM)
     try:
         with control:
-            port, nonce, token = request(control)
+            port, hello, token = request(control)
             udp.connect((str(gateway), port))
-            control.sendall(confirm(udp, nonce))
+            control.sendall(confirm(udp, hello))
     except BaseException:
         udp.close()
         raise
@@ -163,7 +170,7 @@ def serve(mux, gateway, paired_device):
                 udp, port, token = verify(control, gateway)
                 session = {"udp": udp, "port": port, "deadline": time.monotonic() + SESSION_GRACE,
                            "device": target[1], "token": token}
-                print("Verified gateway, awaiting game", port, flush=True)
+                print("Forwarded signed gateway response, awaiting game", port, flush=True)
             elif session and device is not None:
                 # The same gateway socket is reused after a cable or stream drop,
                 # but only for the paired device and the app session that verified it.
