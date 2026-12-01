@@ -36,6 +36,8 @@ Use this setup when the Windows game host is on a different network and the iPho
 
 4. Join the Mac's Wi-Fi IPv4 address with the selected game port on the phone. The gateway accepts traffic from its configured Wi-Fi subnet and accepts a tunnel from the specified Windows peer. The forwarder sends the game packets to the loopback dedicated servers.
 
+The gateway permits eight concurrent relay channels and four new channels per second from one LAN address. New channels must receive a game-server response within ten seconds; responsive channels retain the normal 90-second idle timeout. When unanswered channels consume the admission pool, the oldest is replaced so another LAN client can try to join.
+
 ### USB fallback for a Mac-connected iPhone
 
 When packaging the app, pass `--private-server "$GATEWAY_IP"` (with `ios/setup.sh`, set `SERVER_IP="$GATEWAY_IP"`). Choose the private LAN IPv4 address that the Mac can use to reach the game server. In the separate Mac relay setup above, use the Mac gateway's Wi-Fi address and keep both relay processes running.
