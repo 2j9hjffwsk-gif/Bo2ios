@@ -117,7 +117,7 @@ static NSDictionary *AuthenticatedServerInfo(NSData *packet, NSData *key, NSData
     const uint8_t *bytes=packet.bytes;
     if (memcmp(bytes,PrivateAuthMagic,sizeof(PrivateAuthMagic)) || bytes[8]!=PrivateHelloResponse ||
         memcmp(bytes+9,clientNonce.bytes,PrivateNonceSize)) return nil;
-    NSUInteger payloadLength=(NSUInteger(bytes[header-2])<<8)|bytes[header-1];
+    NSUInteger payloadLength=((NSUInteger)bytes[header-2]<<8)|bytes[header-1];
     if (!payloadLength || packet.length!=header+payloadLength+PrivateTagSize) return nil;
     NSData *body=[packet subdataWithRange:NSMakeRange(0,packet.length-PrivateTagSize)];
     NSData *tag=[packet subdataWithRange:NSMakeRange(packet.length-PrivateTagSize,PrivateTagSize)];
