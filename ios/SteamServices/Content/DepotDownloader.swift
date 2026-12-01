@@ -183,12 +183,14 @@ final class DepotDownloader {
                 func enqueue() {
                     guard next < work.count else { return }
                     let item = work[next]; next += 1
-                    let chunk = plan.manifest.files[item.file].chunks[item.chunk]
+                    let file = plan.manifest.files[item.file]
+                    let chunk = file.chunks[item.chunk]
                     let path = paths[item.file]
                     let verify = existing[item.file]
                     group.addTask {
                         if verify, Self.chunkAlreadyPresent(chunk, path: path) { return (item.key, UInt64(chunk.compressedSize)) }
-                        try await Self.fetchChunk(chunk, plan: plan, path: path, attempts: attempts, seed: item.file &+ item.chunk)
+                        try await Self.fetchChunk(chunk, fileSize: file.size, plan: plan, path: path,
+                                                  attempts: attempts, seed: item.file &+ item.chunk)
                         return (item.key, UInt64(chunk.compressedSize))
                     }
                 }
@@ -288,27 +290,28 @@ final class DepotDownloader {
                 try sizeFile(url.path, to: file.size)
                 paths.append(url.path)
                 result.fileCount += 1
-                result.totalUncompressed += file.size
+                try addManifestSize(file.size, to: &result.totalUncompressed)
                 var pendingBytes: UInt64 = 0
                 for (chunkIndex, chunk) in file.chunks.enumerated() {
                     let item = WorkItem(file: fileIndex, chunk: chunkIndex)
-                    result.totalBytes += UInt64(chunk.compressedSize)
+                    try addManifestSize(UInt64(chunk.compressedSize), to: &result.totalBytes)
                     // A journal records that pwrite returned, not that bytes
                     // survived a process interruption. Trust it only after the
                     // staged bytes still match the manifest's chunk digest.
                     if done.contains(item.key), hadContent,
                        chunkAlreadyPresent(chunk, path: url.path) {
-                        result.doneBytes += UInt64(chunk.compressedSize)
+                        try addManifestSize(UInt64(chunk.compressedSize), to: &result.doneBytes)
                     } else {
                         pending.append(item)
-                        pendingBytes += UInt64(chunk.uncompressedSize)
+                        try addManifestSize(UInt64(chunk.uncompressedSize), to: &pendingBytes)
                     }
                 }
                 // Space already allocated to an existing file is reused; only
                 // its growth needs new space (sparse new files need all of it).
                 let beforeSize = hadContent ? UInt64(before.st_size) : 0
-                result.remainingUncompressed += hadContent
+                let additional = hadContent
                     ? (file.size > beforeSize ? file.size - beforeSize : 0) : pendingBytes
+                try addManifestSize(additional, to: &result.remainingUncompressed)
             }
             result.paths.append(paths)
             result.existing.append(existing)
@@ -318,15 +321,24 @@ final class DepotDownloader {
         return result
     }
 
+    private nonisolated static func addManifestSize(_ value: UInt64, to total: inout UInt64) throws {
+        let (sum, overflow) = total.addingReportingOverflow(value)
+        guard !overflow else { throw SteamError.manifestFetchFailed("Manifest sizes overflow") }
+        total = sum
+    }
+
     /// Create or resize a file to its manifest length. Existing bytes below
     /// that length are kept so resumed and updated installs reuse them.
     private nonisolated static func sizeFile(_ path: String, to size: UInt64) throws {
+        guard let fileSize = off_t(exactly: size) else {
+            throw SteamError.manifestFetchFailed("File size is not representable")
+        }
         let fd = open(path, O_WRONLY | O_CREAT, 0o644)
         guard fd >= 0 else { throw SteamError.chunkDownloadFailed("Cannot create a game file (errno \(errno)).") }
         defer { close(fd) }
         var info = stat()
-        if fstat(fd, &info) == 0, UInt64(info.st_size) == size { return }
-        guard ftruncate(fd, off_t(size)) == 0 else {
+        if fstat(fd, &info) == 0, info.st_size >= 0, UInt64(info.st_size) == size { return }
+        guard ftruncate(fd, fileSize) == 0 else {
             throw SteamError.chunkDownloadFailed("Cannot size a game file (errno \(errno)).")
         }
     }
@@ -339,19 +351,20 @@ final class DepotDownloader {
     private nonisolated static func chunkAlreadyPresent(_ chunk: DepotManifest.ChunkEntry, path: String) -> Bool {
         let length = Int(chunk.uncompressedSize)
         guard chunk.sha.count == Int(CC_SHA1_DIGEST_LENGTH), length > 0,
-              length <= ContentDecryptor.maximumChunkBytes else { return false }
+              length <= ContentDecryptor.maximumChunkBytes,
+              let fileOffset = off_t(exactly: chunk.offset) else { return false }
         let fd = open(path, O_RDONLY)
         guard fd >= 0 else { return false }
         defer { close(fd) }
         var buffer = [UInt8](repeating: 0, count: length)
-        let read = buffer.withUnsafeMutableBytes { pread(fd, $0.baseAddress, length, off_t(chunk.offset)) }
+        let read = buffer.withUnsafeMutableBytes { pread(fd, $0.baseAddress, length, fileOffset) }
         guard read == length else { return false }
         var digest = [UInt8](repeating: 0, count: Int(CC_SHA1_DIGEST_LENGTH))
         _ = CC_SHA1(buffer, CC_LONG(length), &digest)
         return Data(digest) == chunk.sha
     }
 
-    private nonisolated static func fetchChunk(_ chunk: DepotManifest.ChunkEntry, plan: DepotPlan,
+    private nonisolated static func fetchChunk(_ chunk: DepotManifest.ChunkEntry, fileSize: UInt64, plan: DepotPlan,
                                                path: String, attempts: Int, seed: Int) async throws {
         var lastError: Error = SteamError.chunkDownloadFailed("No content server responded.")
         for attempt in 0..<max(1, attempts) {
@@ -369,7 +382,7 @@ final class DepotDownloader {
                 var digest = [UInt8](repeating: 0, count: Int(CC_SHA1_DIGEST_LENGTH))
                 data.withUnsafeBytes { _ = CC_SHA1($0.baseAddress, CC_LONG(data.count), &digest) }
                 guard Data(digest) == chunk.sha else { throw SteamError.checksumMismatch }
-                try write(data, to: path, offset: chunk.offset)
+                try write(data, to: path, offset: chunk.offset, fileSize: fileSize)
                 plan.health.recordSuccess(host)
                 return
             } catch is CancellationError {
@@ -392,14 +405,29 @@ final class DepotDownloader {
         return "other"
     }
 
-    private nonisolated static func write(_ data: Data, to path: String, offset: UInt64) throws {
+    private nonisolated static func write(_ data: Data, to path: String, offset: UInt64, fileSize: UInt64) throws {
+        guard let dataLength = UInt64(exactly: data.count) else {
+            throw SteamError.chunkDownloadFailed("Invalid chunk length.")
+        }
+        let (end, extentOverflow) = offset.addingReportingOverflow(dataLength)
+        guard !extentOverflow, end <= fileSize, off_t(exactly: end) != nil,
+              let fileOffset = off_t(exactly: offset) else {
+            throw SteamError.chunkDownloadFailed("Invalid chunk extent.")
+        }
         let fd = open(path, O_WRONLY)
         guard fd >= 0 else { throw SteamError.chunkDownloadFailed("Cannot open a game file (errno \(errno)).") }
         defer { close(fd) }
         try data.withUnsafeBytes { raw in
             var written = 0
             while written < raw.count {
-                let n = pwrite(fd, raw.baseAddress! + written, raw.count - written, off_t(offset) + off_t(written))
+                guard let delta = off_t(exactly: written) else {
+                    throw SteamError.chunkDownloadFailed("Invalid chunk extent.")
+                }
+                let (position, positionOverflow) = fileOffset.addingReportingOverflow(delta)
+                guard !positionOverflow else {
+                    throw SteamError.chunkDownloadFailed("Invalid chunk extent.")
+                }
+                let n = pwrite(fd, raw.baseAddress! + written, raw.count - written, position)
                 guard n > 0 else { throw SteamError.chunkDownloadFailed("Cannot write a game file (errno \(errno)).") }
                 written += n
             }

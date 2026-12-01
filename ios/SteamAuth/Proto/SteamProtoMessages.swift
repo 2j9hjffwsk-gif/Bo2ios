@@ -208,7 +208,11 @@ struct ProtobufDecoder {
         while offset < data.count {
             let byte = data[offset]
             offset += 1
-            result |= UInt64(byte & 0x7F) << shift
+            let payload = UInt64(byte & 0x7F)
+            guard shift < 63 || payload <= 1 else {
+                throw SteamError.protobufError("Varint overflows UInt64")
+            }
+            result |= payload << shift
             if byte & 0x80 == 0 {
                 return result
             }
@@ -227,7 +231,12 @@ struct ProtobufDecoder {
         guard let wireType = ProtoWireType(rawValue: wireTypeRaw) else {
             throw SteamError.protobufError("Unknown wire type: \(wireTypeRaw)")
         }
-        return (fieldNumber: UInt32(tag >> 3), wireType: wireType)
+        let encodedFieldNumber = tag >> 3
+        guard encodedFieldNumber > 0, encodedFieldNumber <= 0x1FFF_FFFF,
+              let fieldNumber = UInt32(exactly: encodedFieldNumber) else {
+            throw SteamError.protobufError("Invalid field number")
+        }
+        return (fieldNumber: fieldNumber, wireType: wireType)
     }
 
     /// A length prefix, checked against the bytes that remain. Lengths come
