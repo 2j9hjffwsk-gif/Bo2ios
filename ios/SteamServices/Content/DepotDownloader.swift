@@ -13,6 +13,17 @@ import Foundation
 import zlib
 import CommonCrypto
 
+/// Content downloads never follow redirects: a directory-selected origin must
+/// remain the network origin for the entire request.
+private final class ContentURLSessionDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
 /// Progress for one application install, across all of its depots.
 struct SteamDownloadProgress: Equatable, Sendable {
     enum Phase: String, Sendable { case preparing, downloading, finishing }
@@ -63,7 +74,7 @@ final class DepotDownloader {
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 300
         config.httpMaximumConnectionsPerHost = 8
-        return URLSession(configuration: config)
+        return URLSession(configuration: config, delegate: ContentURLSessionDelegate(), delegateQueue: nil)
     }()
 
     /// Replaces the content server directory (host tests only): the servers
@@ -396,12 +407,32 @@ final class DepotDownloader {
     }
 
     private nonisolated static func download(_ urlString: String) async throws -> Data {
-        guard let url = URL(string: urlString) else { throw SteamError.chunkDownloadFailed("Invalid content URL.") }
+        guard let url = URL(string: urlString),
+              let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
+              url.host != nil, url.user == nil, url.password == nil, url.fragment == nil else {
+            throw SteamError.chunkDownloadFailed("Invalid content URL.")
+        }
         let (data, response) = try await http.data(from: url)
+        guard let responseURL = response.url, sameOrigin(url, responseURL) else {
+            throw SteamError.chunkDownloadFailed("Content server changed origin.")
+        }
         guard let status = (response as? HTTPURLResponse)?.statusCode, (200...299).contains(status) else {
             throw SteamError.chunkDownloadFailed("Content server returned HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0).")
         }
         return data
+    }
+
+    private nonisolated static func sameOrigin(_ first: URL, _ second: URL) -> Bool {
+        guard let firstScheme = first.scheme?.lowercased(), let secondScheme = second.scheme?.lowercased(),
+              let firstHost = first.host?.lowercased(), let secondHost = second.host?.lowercased() else { return false }
+        func effectivePort(_ url: URL, scheme: String) -> Int? {
+            if let port = url.port { return port }
+            if scheme == "https" { return 443 }
+            if scheme == "http" { return 80 }
+            return nil
+        }
+        return firstScheme == secondScheme && firstHost == secondHost &&
+            effectivePort(first, scheme: firstScheme) == effectivePort(second, scheme: secondScheme)
     }
 
     // MARK: - Manifest
@@ -579,6 +610,9 @@ final class DepotDownloader {
                 throw SteamError.chunkDownloadFailed("Bad content directory URL")
             }
             let (data, response) = try await Self.http.data(from: url)
+            guard let responseURL = response.url, Self.sameOrigin(url, responseURL) else {
+                throw SteamError.chunkDownloadFailed("Content directory changed origin")
+            }
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 throw SteamError.chunkDownloadFailed("Content directory HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)")
             }
@@ -594,13 +628,13 @@ final class DepotDownloader {
             var skippedHTTP = 0, skippedOther = 0
             for server in servers {
                 let host = (server["vhost"] as? String) ?? (server["host"] as? String) ?? ""
-                guard Self.usableContentHost(host) else { skippedOther += 1; continue }
+                guard let contentURL = Self.contentURL(for: host) else { skippedOther += 1; continue }
                 switch Self.serverEligibility(server, appID: appID) {
                 case .usable: break
                 case .noHTTPS: skippedHTTP += 1; continue
                 case .other: skippedOther += 1; continue
                 }
-                let entry = "https://\(host)"
+                let entry = contentURL.absoluteString
                 if !hosts.contains(entry) { hosts.append(entry) }
             }
             SteamLog.event("[steam-cdn] offered=\(servers.count) usable=\(hosts.count) skipped-no-https=\(skippedHTTP) skipped-other=\(skippedOther)")
@@ -615,10 +649,34 @@ final class DepotDownloader {
     }
 
     nonisolated static func usableContentHost(_ host: String) -> Bool {
-        guard host.contains("."), !host.contains(" "), !host.contains("/"), !host.contains("*"),
-              !host.contains("lancache"), !host.contains(":") else { return false }
-        return host.hasSuffix(".steamcontent.com") || host.hasSuffix(".akamaized.net") ||
-            host.hasSuffix(".steampipe.steamcontent.com") || host.hasSuffix(".steamstatic.com")
+        guard !host.isEmpty, host.utf8.count <= 253 else { return false }
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count >= 3, labels.allSatisfy({ label in
+            guard !label.isEmpty, label.utf8.count <= 63,
+                  let first = label.utf8.first, let last = label.utf8.last,
+                  first != 45, last != 45 else { return false }
+            return label.utf8.allSatisfy { byte in
+                (48...57).contains(byte) || (65...90).contains(byte) ||
+                    (97...122).contains(byte) || byte == 45
+            }
+        }) else { return false }
+
+        let canonicalHost = host.lowercased()
+        guard !canonicalHost.contains("lancache") else { return false }
+        return canonicalHost.hasSuffix(".steamcontent.com") || canonicalHost.hasSuffix(".akamaized.net") ||
+            canonicalHost.hasSuffix(".steamstatic.com")
+    }
+
+    private nonisolated static func contentURL(for host: String) -> URL? {
+        guard usableContentHost(host) else { return nil }
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = host
+        guard components.user == nil, components.password == nil, components.port == nil,
+              components.query == nil, components.fragment == nil, let url = components.url,
+              url.scheme?.lowercased() == "https", url.host?.lowercased() == host.lowercased(),
+              url.port == nil else { return nil }
+        return url
     }
 
     /// Unified-service GetCDNAuthToken → "?auth=…" query fragment for this
