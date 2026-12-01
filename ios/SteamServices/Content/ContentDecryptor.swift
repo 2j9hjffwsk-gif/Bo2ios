@@ -20,6 +20,19 @@ import zlib
 /// files.
 struct ContentDecryptor {
 
+    // Steam chunks are normally at most 1 MiB. The larger chunk allowance
+    // preserves format headroom while keeping eight concurrent downloads
+    // within a finite process-memory budget. Manifests have a separate limit.
+    static let maximumChunkBytes = 4 * 1024 * 1024
+    static let maximumManifestBytes = 64 * 1024 * 1024
+    private static let maximumContainerOverheadBytes = 64 * 1024
+    private static let maximumEncryptionOverheadBytes = 32 // IV plus one AES padding block
+    private static let maximumLZMADictionaryBytes = 16 * 1024 * 1024
+    static let maximumCompressedChunkBytes = maximumChunkBytes + maximumContainerOverheadBytes
+    static let maximumEncryptedChunkBytes = maximumCompressedChunkBytes + maximumEncryptionOverheadBytes
+    static let maximumCompressedManifestBytes = maximumManifestBytes + maximumContainerOverheadBytes
+    static let maximumManifestDownloadBytes = maximumCompressedManifestBytes + maximumEncryptionOverheadBytes
+
     // MARK: - AES
 
     /// Decrypts a depot chunk or an encrypted manifest string.
@@ -33,6 +46,9 @@ struct ContentDecryptor {
         }
         guard encryptedData.count > 16 else {
             throw SteamError.decryptionFailed("Encrypted data too small")
+        }
+        guard encryptedData.count <= maximumManifestDownloadBytes else {
+            throw SteamError.decryptionFailed("Encrypted data exceeds the byte limit")
         }
 
         let ivCipher = encryptedData.prefix(16)
@@ -86,19 +102,23 @@ struct ContentDecryptor {
 
     // MARK: - Decompression
 
-    /// Upper bound for one decoded chunk or manifest payload. Steam chunks are
-    /// at most 1 MiB; the bound only rejects hostile size fields.
-    static let maximumChunkBytes = 64 * 1024 * 1024
-
     /// Undoes the compression container of a decrypted chunk. Steam serves
     /// three, told apart by their first bytes: "VSZa" (zstd), "VZ" (LZMA) and,
     /// for older content, a single-entry PKZip archive. Anything else is tried
     /// as a bare LZMA stream, then accepted as-is if it already has the
     /// expected size.
-    static func decompressChunk(compressedData: Data, expectedSize: Int) throws -> Data {
+    static func decompressChunk(compressedData: Data, expectedSize: Int,
+                                maximumOutputSize: Int = maximumChunkBytes) throws -> Data {
+        guard maximumOutputSize > 0, maximumOutputSize <= maximumManifestBytes,
+              expectedSize >= 0, expectedSize <= maximumOutputSize,
+              compressedData.count <= maximumOutputSize + maximumContainerOverheadBytes else {
+            throw SteamError.decompressionFailed
+        }
+
         // "VSZa": zstd frame between an 8-byte header and a 15-byte footer.
         if compressedData.count > 23, compressedData.prefix(4).elementsEqual([0x56, 0x53, 0x5A, 0x61]) {
-            do { return try decompressVZstd(compressedData, expectedSize: expectedSize) }
+            do { return try decompressVZstd(compressedData, expectedSize: expectedSize,
+                                            maximumOutputSize: maximumOutputSize) }
             catch { throw SteamError.chunkDecodeFailed("vzstd") }
         }
 
@@ -106,14 +126,15 @@ struct ContentDecryptor {
         if compressedData.count >= 2 {
             let header = compressedData.prefix(2)
             if header[0] == 0x56 && header[1] == 0x5A {
-                do { return try decompressVZip(compressedData, expectedSize: expectedSize) }
+                do { return try decompressVZip(compressedData, expectedSize: expectedSize,
+                                               maximumOutputSize: maximumOutputSize) }
                 catch { throw SteamError.chunkDecodeFailed("vzip") }
             }
         }
 
         // Older content: a single-entry PKZip archive.
         if compressedData.count >= 30, compressedData.prefix(4).elementsEqual([0x50, 0x4B, 0x03, 0x04]) {
-            guard expectedSize > 0, expectedSize <= maximumChunkBytes else { throw SteamError.chunkDecodeFailed("zip-size") }
+            guard expectedSize > 0, expectedSize <= maximumOutputSize else { throw SteamError.chunkDecodeFailed("zip-size") }
             var output = Data(count: expectedSize)
             var produced = 0
             let rc = compressedData.withUnsafeBytes { inPtr in
@@ -127,7 +148,9 @@ struct ContentDecryptor {
             return output
         }
 
-        if compressedData.count > 5, let decompressed = decompressLZMA(compressedData, expectedSize: expectedSize) {
+        if compressedData.count > 5,
+           let decompressed = decompressLZMA(compressedData, expectedSize: expectedSize,
+                                             maximumOutputSize: maximumOutputSize) {
             return decompressed
         }
 
@@ -147,7 +170,8 @@ struct ContentDecryptor {
 
     /// "VZa" container: 'VZ' 'a' + crc32(4) | LZMA properties(5) | raw LZMA1 |
     /// crc32(4) + uncompressed size(4) + 'zv'.
-    private static func decompressVZip(_ data: Data, expectedSize: Int) throws -> Data {
+    private static func decompressVZip(_ data: Data, expectedSize: Int,
+                                       maximumOutputSize: Int) throws -> Data {
         guard data.count > 22 else {
             throw SteamError.decompressionFailed
         }
@@ -158,7 +182,7 @@ struct ContentDecryptor {
             .withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self)) })
         // The footer's size is untrusted: it must agree with the manifest when
         // the manifest supplies one, and it may never request an unbounded buffer.
-        guard size > 0, size <= maximumChunkBytes, expectedSize <= 0 || size == expectedSize else {
+        guard size > 0, size <= maximumOutputSize, expectedSize <= 0 || size == expectedSize else {
             throw SteamError.decompressionFailed
         }
 
@@ -182,13 +206,14 @@ struct ContentDecryptor {
 
     /// "VSZa" container: 'VSZa' + crc32(4) | zstd frame | crc32(4) + size(4) +
     /// 'zsv' footer (15 bytes).
-    private static func decompressVZstd(_ data: Data, expectedSize: Int) throws -> Data {
+    private static func decompressVZstd(_ data: Data, expectedSize: Int,
+                                        maximumOutputSize: Int) throws -> Data {
         let zstdData = data[8..<(data.count - 15)]
         // The capacity comes from the manifest's cb_original. The decoder's own
         // frame-size query runs outside its error-safe wrapper and exits the
         // process on a malformed header, so it is not used; an undersized buffer
         // is reported as an error by the wrapper.
-        guard expectedSize > 0, expectedSize <= maximumChunkBytes else {
+        guard expectedSize > 0, expectedSize <= maximumOutputSize else {
             throw SteamError.decompressionFailed
         }
         let capacity = expectedSize
@@ -208,8 +233,26 @@ struct ContentDecryptor {
     }
 
     /// A bare LZMA stream, through the Compression framework.
-    private static func decompressLZMA(_ data: Data, expectedSize: Int) -> Data? {
-        let outputSize = expectedSize > 0 ? expectedSize : data.count * 10
+    private static func decompressLZMA(_ data: Data, expectedSize: Int,
+                                       maximumOutputSize: Int) -> Data? {
+        // An LZMA-alone stream declares its dictionary in property bytes 1...4.
+        // Bound Compression.framework's decoder workspace before invoking it.
+        guard data.count >= 5 else { return nil }
+        let dictionarySize = Int(data[1..<5].withUnsafeBytes {
+            UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self))
+        })
+        guard dictionarySize <= maximumLZMADictionaryBytes else { return nil }
+
+        let outputSize: Int
+        if expectedSize > 0 {
+            guard expectedSize <= maximumOutputSize else { return nil }
+            outputSize = expectedSize
+        } else {
+            let (heuristic, overflow) = data.count.multipliedReportingOverflow(by: 10)
+            guard !overflow else { return nil }
+            outputSize = min(heuristic, maximumOutputSize)
+        }
+        guard outputSize > 0 else { return nil }
         var outputBuffer = Data(count: outputSize)
 
         let decompressedSize = data.withUnsafeBytes { srcPtr -> Int in
@@ -254,7 +297,14 @@ struct ContentDecryptor {
         expectedCRC: UInt32,
         expectedSize: Int
     ) throws -> Data {
+        guard expectedSize > 0, expectedSize <= maximumChunkBytes,
+              encryptedData.count <= maximumEncryptedChunkBytes else {
+            throw SteamError.chunkDecodeFailed("resource-limit")
+        }
         let decrypted = try decryptChunk(encryptedData: encryptedData, depotKey: depotKey)
+        guard decrypted.count <= maximumCompressedChunkBytes else {
+            throw SteamError.chunkDecodeFailed("resource-limit")
+        }
         let decompressed = try decompressChunk(compressedData: decrypted, expectedSize: expectedSize)
 
         if expectedCRC != 0, adler32(decompressed) != expectedCRC {

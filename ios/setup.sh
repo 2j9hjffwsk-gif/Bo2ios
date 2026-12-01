@@ -30,6 +30,7 @@
 #   TEAM         your Apple team. Leave unset for an unsigned IPA to sign with SideStore or a signing service.
 #   GAME_ZIP     a ZIP of your game folder to put inside the app. Without it the app starts with no game files.
 #   LIBRARY_ORIGIN  HTTPS origin of your private library installer (docs/PRIVATE-SERVERS.md), for use without GAME_ZIP
+#   LIBRARY_TOKEN   pairing token file for LIBRARY_ORIGIN; pass the same file to steam_install_server.py
 #   ONLINE       1 (default) links the Steam network transport into Multiplayer and Zombies; 0 leaves it out
 #   PRIVATE_SERVER  1 (default) links the LAN-mode server transport into Zombies, and into Multiplayer
 #                when PLUTO_LUA_ZIP is set; 0 leaves it out
@@ -45,7 +46,7 @@ INPUTS=${BO2_INPUTS:-$HOME/.bo2-native/steam}
 MODES=${MODES:-sps mps zms}
 JOBS=${JOBS:-3}
 UPSTREAM=218dc8040956c0ec033eed02fe39866b7967892a   # bo2-mac v0.2.0-test.4
-VPX=v1.15.2
+VPX=d168454ecd099805c675d4a98c66f4891373302a  # libvpx v1.15.2
 TCI=e3f075a62742913bb734a55a474aec65c9e5745e          # github.com/1rhino2/unicorn-tci
 HKSC=afa5ace6b2d11891b094ca637ccc772b9ef4ea59         # github.com/Jake-NotTheMuss/hksc
 ONLINE=${ONLINE:-1}
@@ -113,12 +114,18 @@ stage_source() {
 
 stage_deps() {
   mkdir -p "$ROOT/deps"; cd "$ROOT/deps"
-  if [ ! -f vpx-ios/libvpx.a ]; then
-    [ -d libvpx-src ] || git -c advice.detachedHead=false clone -q --depth 1 --branch $VPX https://github.com/webmproject/libvpx libvpx-src
-    mkdir -p vpx-ios
-    (cd vpx-ios && ../libvpx-src/configure --target=arm64-darwin-gcc --disable-examples --disable-tools \
+  if [ ! -f vpx-ios-$VPX/libvpx.a ]; then
+    if [ ! -d libvpx-src-$VPX ]; then
+      git init -q libvpx-src-$VPX
+      git -C libvpx-src-$VPX fetch --depth 1 https://github.com/webmproject/libvpx "$VPX"
+      git -C libvpx-src-$VPX -c advice.detachedHead=false checkout -q --detach "$VPX"
+    fi
+    [ "$(git -C libvpx-src-$VPX rev-parse HEAD)" = "$VPX" ] &&
+      [ -z "$(git -C libvpx-src-$VPX status --porcelain)" ] || die "Unexpected libvpx source revision or local changes"
+    mkdir -p vpx-ios-$VPX
+    (cd vpx-ios-$VPX && ../libvpx-src-$VPX/configure --target=arm64-darwin-gcc --disable-examples --disable-tools \
         --disable-docs --disable-unit-tests --disable-vp8-encoder --disable-vp9-encoder >configure.log \
-      && make -j"$JOBS" >build.log 2>&1) || die "libvpx did not build; see $ROOT/deps/vpx-ios/build.log"
+      && make -j"$JOBS" >build.log 2>&1) || die "libvpx did not build; see $ROOT/deps/vpx-ios-$VPX/build.log"
   fi
   if [ ! -f tci-device/libunicorn.a ]; then
     if [ ! -d interpreter ]; then
@@ -139,7 +146,7 @@ stage_deps() {
     (cd hksc && ./configure --game=t6 --multi-plat --release >configure.log 2>&1 && make -j"$JOBS" >build.log 2>&1) \
       || die "Hksc did not build; see $ROOT/deps/hksc/build.log"
   fi
-  for lib in vpx-ios/libvpx.a tci-device/libunicorn.a; do
+  for lib in vpx-ios-$VPX/libvpx.a tci-device/libunicorn.a; do
     xcrun lipo -archs "$lib" | grep -qx arm64 || die "$lib is not an arm64 library"
   done
   say "deps ready"
@@ -186,7 +193,7 @@ stage_link() {
     say "linking $mode${options:+ ($options)}"
     rm -f "device/$mode/$mode.framework/Info.plist" "device/$mode/link-options"
     # shellcheck disable=SC2086
-    python3 -u "$HERE/link_mode.py" "$ROOT" "$mode" --vpx deps/vpx-ios/libvpx.a --unicorn deps/tci-device/libunicorn.a $options \
+    python3 -u "$HERE/link_mode.py" "$ROOT" "$mode" --vpx deps/vpx-ios-$VPX/libvpx.a --unicorn deps/tci-device/libunicorn.a $options \
       >"link-$mode.log" 2>&1 || die "$mode did not link; see $ROOT/link-$mode.log"
     echo "$options" >"device/$mode/link-options"
   done
@@ -202,7 +209,13 @@ stage_package() {
   options=""
   [ -n "${TEAM:-}" ] && options="--team $TEAM" || options="--unsigned"
   [ -n "${GAME_ZIP:-}" ] || options="$options --shell-only"
-  [ -z "${LIBRARY_ORIGIN:-}" ] || options="$options --library-origin $LIBRARY_ORIGIN"
+  if [ -n "${LIBRARY_ORIGIN:-}" ]; then
+    [ -n "${LIBRARY_TOKEN:-}" ] || die "set LIBRARY_TOKEN with LIBRARY_ORIGIN"
+    [ -f "$LIBRARY_TOKEN" ] || die "LIBRARY_TOKEN does not name a file"
+    options="$options --library-origin $LIBRARY_ORIGIN --library-token-file $LIBRARY_TOKEN"
+  elif [ -n "${LIBRARY_TOKEN:-}" ]; then
+    die "set LIBRARY_ORIGIN with LIBRARY_TOKEN"
+  fi
   [ -z "${SERVER_IP:-}" ] || options="$options --private-server $SERVER_IP"
   [ -z "${RECEIPT:-}" ] || options="$options --receipt $RECEIPT"
   # shellcheck disable=SC2086

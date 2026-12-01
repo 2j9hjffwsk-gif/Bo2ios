@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import subprocess
 import tempfile
@@ -26,12 +27,18 @@ def command(*args):
     subprocess.run([str(a) for a in args],check=True)
 
 
-def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin, lan_root, private_server,
+def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin, library_token_file,
+            lan_root, private_server,
             unsigned=False, shell_only=False, modes=ALL_MODES):
     MODES = tuple(mode for mode in ALL_MODES if mode in modes)
     if not MODES:
         raise ValueError("No game mode to package")
     root, out, work = root.resolve(), out.resolve(), work.resolve()
+    if bool(library_origin) != bool(library_token_file):
+        raise ValueError("Library origin and pairing token file must be supplied together")
+    library_token = library_token_file.read_text().strip() if library_token_file else None
+    if library_token and not re.fullmatch(r"[A-Za-z0-9_-]{43}", library_token):
+        raise ValueError("Library pairing token must be one token_urlsafe(32) value")
     src = Path(__file__).resolve().parent
     # Require the linked game binary and generated memory sections of every listed mode before packaging.
     mode_dirs = {mode: (lan_root if lan_root and mode in ("mps", "zms") else root/"device") / mode for mode in MODES}
@@ -110,6 +117,7 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
             info["BO2PrivateServer"] = str(private_server)
         if library_origin:
             info["GameLibraryOrigin"] = library_origin
+            info["GameLibraryToken"] = library_token
         info.setdefault("CFBundleURLTypes",[]).append(dict(CFBundleURLName="Steam library callback",
                                                          CFBundleURLSchemes=["bo2library"]))
         info_path.write_bytes(plistlib.dumps(info))
@@ -165,11 +173,12 @@ if __name__=="__main__":
     p.add_argument("--bundle-id", required=True, help="Your registered app bundle identifier")
     p.add_argument("--receipt", type=Path, help="Your private Steam ownership plist; leave out for a build that holds no account")
     p.add_argument("--library-origin", help="HTTPS origin of your private installation service")
+    p.add_argument("--library-token-file", type=Path, help="Pairing token file for your private installation service")
     p.add_argument("--lan-root", type=Path, help="Prebuilt LAN frameworks and sections in mps/ and zms/")
     p.add_argument("--modes", nargs="+", choices=ALL_MODES, default=list(ALL_MODES),
                    help="The modes to put in the app; each one listed must be linked")
     p.add_argument("--private-server", type=IPv4Address, help="Private IPv4 gateway preset for the Join menu and USB fallback")
     a=p.parse_args()
     if not a.unsigned and not a.team: p.error("--team is required unless --unsigned")
-    package(a.root,a.game_zip,a.output,a.team,a.work,a.bundle_id,a.receipt,a.library_origin,a.lan_root,a.private_server,
-            a.unsigned,a.shell_only,a.modes)
+    package(a.root,a.game_zip,a.output,a.team,a.work,a.bundle_id,a.receipt,a.library_origin,a.library_token_file,
+            a.lan_root,a.private_server,a.unsigned,a.shell_only,a.modes)

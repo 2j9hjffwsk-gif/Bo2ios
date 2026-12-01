@@ -5,6 +5,8 @@
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <CommonCrypto/CommonHMAC.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -13,6 +15,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 extern "C" void *pluto_original_send(State*, uint32_t, void*);
@@ -36,24 +39,77 @@ extern "C" const uint8_t bo2_mp_lua_bytes[];
 
 namespace {
 using Packet = std::vector<uint8_t>;
+using Key = std::array<uint8_t,32>;
 enum class Phase { Idle, Settings, Rules, Mods, Challenge, Playing };
+constexpr uint8_t authMagic[8]={'B','O','2','A','U','T','H','1'};
+constexpr uint8_t authData=3;
+constexpr size_t authHeader=49,authTag=32,maxPacket=65507,maxChunk=maxPacket-authHeader-authTag;
 std::mutex lock;
 std::atomic<Phase> phase{Phase::Idle};
 int channel=-1, listener=-1;
 bool usb=false, configured=false;
 in_addr peerIP{};
 uint16_t peerPort=0;
+std::string sessionToken;
 std::array<uint8_t,20> gamePeer{};
 Packet incoming, outgoing;
 Packet serverMap, nextPacket;
 size_t written=0;
+Key sendKey{},receiveKey{};
+std::array<uint8_t,16> sessionID{};
+uint64_t sendSequence=1,sendPacketID=1;
+
+struct ReplayWindow {
+    uint64_t highest=0,seen=0;
+    bool accept(uint64_t sequence) {
+        if(!sequence)return false;
+        if(sequence>highest){
+            uint64_t shift=sequence-highest;
+            seen=shift>=64?1:(seen<<shift)|1;
+            highest=sequence;return true;
+        }
+        uint64_t distance=highest-sequence;
+        if(distance>=64 || (seen&(uint64_t{1}<<distance)))return false;
+        seen|=uint64_t{1}<<distance;return true;
+    }
+} receiveWindow;
+
+struct Assembly {
+    uint64_t id;
+    uint32_t total;
+    std::vector<Packet> chunks;
+};
+std::vector<Assembly> assemblies;
+
+void appendBE(Packet& packet,uint64_t value,unsigned bytes) {
+    for(unsigned shift=bytes*8;shift;shift-=8)packet.push_back(value>>(shift-8));
+}
+uint64_t readBE(const uint8_t *bytes,unsigned size) {
+    uint64_t value=0;
+    for(unsigned i=0;i<size;i++)value=(value<<8)|bytes[i];
+    return value;
+}
+Key mac(const Key& key,const void *bytes,size_t length) {
+    Key digest{};
+    CCHmac(kCCHmacAlgSHA256,key.data(),key.size(),bytes,length,digest.data());
+    return digest;
+}
+Key trafficKey(const uint8_t *session,const char *label,size_t length) {
+    Key base{};memcpy(base.data(),session,base.size());
+    return mac(base,label,length);
+}
+bool equalTag(const uint8_t *left,const uint8_t *right,size_t length) {
+    uint8_t different=0;
+    for(size_t i=0;i<length;i++)different|=left[i]^right[i];
+    return different==0;
+}
 
 // Drop only the byte stream. The handshake phase and any pending map packet
 // belong to the game connection, which survives a USB reconnect.
 void closeChannel() {
     if(channel>=0) close(channel);
     channel=-1;
-    incoming.clear();outgoing.clear();written=0;
+    incoming.clear();outgoing.clear();assemblies.clear();written=0;
 }
 bool nonblocking(int fd) {
     return fd>=0 && fcntl(fd,F_SETFL,fcntl(fd,F_GETFL,0)|O_NONBLOCK)==0;
@@ -68,6 +124,9 @@ bool ready() {
     setsockopt(fd,SOL_SOCKET,SO_NOSIGPIPE,&yes,sizeof yes);
     // Game packets are small and frequent. Send each at once.
     setsockopt(fd,IPPROTO_TCP,TCP_NODELAY,&yes,sizeof yes);
+    // Authenticate every new byte stream before any framed game traffic.
+    outgoing.assign(sessionToken.begin(),sessionToken.end());
+    outgoing.push_back('\n');
     channel=fd;
     return true;
 }
@@ -81,16 +140,33 @@ bool flush() {
     }
     outgoing.clear();written=0;return true;
 }
-bool transmit(const Packet& p) {
-    if(!ready() || p.empty() || p.size()>65507) return false;
-    if(!usb) return send(channel,p.data(),p.size(),0)==static_cast<ssize_t>(p.size());
-    if(outgoing.size()-written+p.size()+2>1024*1024) return false;
+bool transmitFrame(const Packet& frame) {
+    if(!ready() || frame.empty() || frame.size()>maxPacket) return false;
+    if(!usb) return send(channel,frame.data(),frame.size(),0)==static_cast<ssize_t>(frame.size());
+    if(outgoing.size()-written+frame.size()+2>1024*1024) return false;
     if(written){outgoing.erase(outgoing.begin(),outgoing.begin()+written);written=0;}
-    outgoing.push_back(p.size()>>8);outgoing.push_back(static_cast<uint8_t>(p.size()));
-    outgoing.insert(outgoing.end(),p.begin(),p.end());
+    outgoing.push_back(frame.size()>>8);outgoing.push_back(static_cast<uint8_t>(frame.size()));
+    outgoing.insert(outgoing.end(),frame.begin(),frame.end());
     return flush();
 }
-Packet take() {
+bool transmit(const Packet& packet) {
+    if(packet.empty() || packet.size()>maxPacket || !sendSequence || !sendPacketID)return false;
+    for(size_t offset=0;offset<packet.size();offset+=maxChunk){
+        size_t length=std::min(maxChunk,packet.size()-offset);
+        Packet frame;frame.reserve(authHeader+length+authTag);
+        frame.insert(frame.end(),authMagic,authMagic+sizeof authMagic);
+        frame.push_back(authData);
+        frame.insert(frame.end(),sessionID.begin(),sessionID.end());
+        appendBE(frame,sendSequence++,8);appendBE(frame,sendPacketID,8);
+        appendBE(frame,packet.size(),4);appendBE(frame,offset,2);appendBE(frame,length,2);
+        frame.insert(frame.end(),packet.begin()+offset,packet.begin()+offset+length);
+        Key tag=mac(sendKey,frame.data(),frame.size());
+        frame.insert(frame.end(),tag.begin(),tag.end());
+        if(!transmitFrame(frame))return false;
+    }
+    ++sendPacketID;return true;
+}
+Packet takeFrame() {
     if(!ready()) return {};
     std::array<uint8_t,65536> buffer;
     if(!usb){
@@ -110,6 +186,57 @@ Packet take() {
     Packet p(incoming.begin()+2,incoming.begin()+2+len);
     incoming.erase(incoming.begin(),incoming.begin()+2+len);
     return p;
+}
+struct Fragment { uint64_t id;uint32_t total;uint16_t offset;Packet bytes; };
+bool openFrame(const Packet& frame,Fragment& fragment) {
+    if(frame.size()<authHeader+authTag || frame.size()>maxPacket ||
+       memcmp(frame.data(),authMagic,sizeof authMagic) || frame[8]!=authData ||
+       memcmp(frame.data()+9,sessionID.data(),sessionID.size()))return false;
+    Key expected=mac(receiveKey,frame.data(),frame.size()-authTag);
+    if(!equalTag(expected.data(),frame.data()+frame.size()-authTag,authTag))return false;
+    uint64_t sequence=readBE(frame.data()+25,8),packetID=readBE(frame.data()+33,8);
+    uint32_t total=static_cast<uint32_t>(readBE(frame.data()+41,4));
+    uint16_t offset=static_cast<uint16_t>(readBE(frame.data()+45,2));
+    uint16_t length=static_cast<uint16_t>(readBE(frame.data()+47,2));
+    if(!packetID || !total || total>maxPacket || offset>=total || offset%maxChunk ||
+       length!=std::min(maxChunk,size_t(total-offset)) || frame.size()!=authHeader+length+authTag ||
+       !receiveWindow.accept(sequence))return false;
+    fragment={packetID,total,offset,Packet(frame.begin()+authHeader,frame.end()-authTag)};
+    return true;
+}
+Packet assemble(Fragment fragment) {
+    auto found=assemblies.end();
+    for(auto it=assemblies.begin();it!=assemblies.end();++it)if(it->id==fragment.id){found=it;break;}
+    if(found==assemblies.end()){
+        if(assemblies.size()>=8)assemblies.erase(assemblies.begin());
+        size_t count=(fragment.total+maxChunk-1)/maxChunk;
+        assemblies.push_back({fragment.id,fragment.total,std::vector<Packet>(count)});
+        found=assemblies.end()-1;
+    }
+    if(found->total!=fragment.total){assemblies.erase(found);return {};}
+    size_t index=fragment.offset/maxChunk;
+    if(index>=found->chunks.size() || !found->chunks[index].empty()){
+        assemblies.erase(found);return {};
+    }
+    found->chunks[index]=std::move(fragment.bytes);
+    size_t size=0;
+    for(const auto& chunk:found->chunks){if(chunk.empty())return {};size+=chunk.size();}
+    if(size!=found->total){assemblies.erase(found);return {};}
+    Packet packet;packet.reserve(size);
+    for(const auto& chunk:found->chunks)packet.insert(packet.end(),chunk.begin(),chunk.end());
+    assemblies.erase(found);return packet;
+}
+Packet take() {
+    Packet frame=takeFrame();
+    if(frame.empty())return {};
+    Fragment fragment{};
+    if(!openFrame(frame,fragment)){
+        // A loopback stream is not trusted until it proves possession of the
+        // gateway session key. Drop an unauthenticated connector immediately.
+        if(usb)closeChannel();
+        return {};
+    }
+    return assemble(std::move(fragment));
 }
 std::string command(const Packet& p) {
     if(p.size()<5 || std::memcmp(p.data(),"\xff\xff\xff\xff",4)) return {};
@@ -188,6 +315,13 @@ bool privateConnectCommand(const State& s) {
     return true;
 }
 
+bool validSessionToken(const char *token) {
+    if(!token || strlen(token)!=64) return false;
+    for(size_t i=0;i<64;i++)
+        if(!((token[i]>='0' && token[i]<='9') || (token[i]>='a' && token[i]<='f'))) return false;
+    return true;
+}
+
 // r5369 writes NUL-terminated strings, then an empty string, after the
 // gamestate checksum. The retail reader expects section 6 immediately there.
 bool findSection6(uint32_t msg,uint64_t pos,uint32_t& section) {
@@ -239,10 +373,19 @@ Member tableValue(uint32_t table,const char *key) {
 }
 }
 
-extern "C" bool bo2_pluto_start(const char *ip,uint16_t port,bool useUSB) {
+extern "C" bool bo2_pluto_start(const char *ip,uint16_t port,bool useUSB,
+                                const uint8_t *session,const uint8_t *sessionIdentifier,const char *token) {
     std::lock_guard<std::mutex> guard(lock);
-    if(configured || !ip || !port || inet_pton(AF_INET,ip,&peerIP)!=1) return false;
+    if(configured || !ip || !port || !session || !sessionIdentifier ||
+       (useUSB && !validSessionToken(token)) || inet_pton(AF_INET,ip,&peerIP)!=1) return false;
+    static const char clientLabel[]="BO2 client to server v1";
+    static const char serverLabel[]="BO2 server to client v1";
+    sendKey=trafficKey(session,clientLabel,sizeof(clientLabel)-1);
+    receiveKey=trafficKey(session,serverLabel,sizeof(serverLabel)-1);
+    memcpy(sessionID.data(),sessionIdentifier,sessionID.size());
+    receiveWindow={};sendSequence=1;sendPacketID=1;assemblies.clear();
     peerPort=port;usb=useUSB;
+    sessionToken=useUSB?token:"";
     sockaddr_in addr{};addr.sin_family=AF_INET;addr.sin_len=sizeof(addr);
     int fd=socket(AF_INET,useUSB?SOCK_STREAM:SOCK_DGRAM,0);
     if(!nonblocking(fd)){if(fd>=0)close(fd);return false;}
@@ -324,7 +467,10 @@ extern "C" void *bo2_pluto_receive(State *s,uint32_t pc,void *mem){
         else if(phase==Phase::Playing && tag=="statresponse" && !serverMap.empty())
             nextPacket.swap(serverMap);
     }
-    if(p.empty()) return pluto_original_receive(s,pc,mem);
+    // Once a private transport is configured, the selected server is reachable
+    // only through the authenticated channel. Polling the original socket here
+    // would reintroduce an unauthenticated path into the guest packet buffer.
+    if(p.empty()){returns(*s,0);return mem;}
     uint32_t from=win32_arg(*s,0),msg=win32_arg(*s,1);
     uint32_t dest=win32_mem_read32(msg+8);
     if(p.size()>=win32_mem_read32(msg+16) || uint64_t(dest)+p.size()>UINT32_MAX){

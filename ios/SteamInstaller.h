@@ -1,5 +1,36 @@
 #import <AuthenticationServices/AuthenticationServices.h>
 #import <CommonCrypto/CommonDigest.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/stat.h>
+
+static NSString *const BO2InstallIncompleteMarker = @".bo2-install-incomplete";
+
+static BOOL ExchangeInstallGenerations(NSURL *staged, NSURL *installed, NSError **error) {
+    if (renameatx_np(AT_FDCWD, staged.fileSystemRepresentation,
+                     AT_FDCWD, installed.fileSystemRepresentation, RENAME_SWAP) == 0) return YES;
+    int code = errno;
+    if (error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:code userInfo:@{
+        NSLocalizedDescriptionKey: @"Could not publish the verified game generation."
+    }];
+    return NO;
+}
+
+static NSData *InstallGenerationMarker(NSURL *installed, BOOL existing, NSError **error) {
+    if (!existing) return [@"install\n" dataUsingEncoding:NSUTF8StringEncoding];
+    struct stat information;
+    if (stat(installed.fileSystemRepresentation, &information) != 0) {
+        int code = errno;
+        if (error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:code userInfo:@{
+            NSLocalizedDescriptionKey: @"Could not identify the installed game generation."
+        }];
+        return nil;
+    }
+    NSString *value = [NSString stringWithFormat:@"repair:%llu:%llu\n",
+        (unsigned long long)information.st_dev, (unsigned long long)information.st_ino];
+    return [value dataUsingEncoding:NSUTF8StringEncoding];
+}
 
 
 
@@ -48,9 +79,11 @@ static NSString *FileDigest(NSURL *url) {
 }
 - (void)begin {
     NSString *origin = [NSBundle.mainBundle objectForInfoDictionaryKey:@"GameLibraryOrigin"];
+    NSString *pairingToken = [NSBundle.mainBundle objectForInfoDictionaryKey:@"GameLibraryToken"];
     NSURLComponents *url = [origin isKindOfClass:NSString.class] ? [NSURLComponents componentsWithString:origin] : nil;
     if (![url.scheme.lowercaseString isEqualToString:@"https"] || !url.host.length || url.user || url.password ||
-        url.query || url.fragment || (url.path.length && ![url.path isEqualToString:@"/"])) {
+        url.query || url.fragment || (url.path.length && ![url.path isEqualToString:@"/"]) ||
+        ![pairingToken isKindOfClass:NSString.class] || pairingToken.length != 43) {
         [self report:@"Configure an HTTPS game library origin to use Steam installation." done:YES];
         return;
     }
@@ -62,6 +95,7 @@ static NSString *FileDigest(NSURL *url) {
     unsigned char hash[CC_SHA256_DIGEST_LENGTH];CC_SHA256(bytes.bytes,(CC_LONG)bytes.length,hash);
     [self report:@"Connecting to your private game library…" done:NO];
     NSMutableURLRequest *setup=[self request:[@"/login-url?challenge=" stringByAppendingString:HexDigest(hash)] token:nil];
+    [setup setValue:pairingToken forHTTPHeaderField:@"X-BO2-Library-Token"];
     setup.timeoutInterval=10;
     [[self.session dataTaskWithRequest:setup completionHandler:^(NSData *data,NSURLResponse *response,NSError *failure){
         NSDictionary *json=data?[NSJSONSerialization JSONObjectWithData:data options:0 error:nil]:nil;
@@ -106,7 +140,26 @@ static NSString *FileDigest(NSURL *url) {
             NSURL *support=[fm URLForDirectory:NSApplicationSupportDirectory inDomain:NSUserDomainMask appropriateForURL:nil create:YES error:nil];
             NSURL *installed=[support URLByAppendingPathComponent:@"BO2GameFiles"];
             BOOL existing=[fm fileExistsAtPath:installed.path];
-            NSURL *root=existing?installed:[support URLByAppendingPathComponent:@"BO2GameFiles.partial"];
+            if([fm fileExistsAtPath:[installed URLByAppendingPathComponent:BO2InstallIncompleteMarker].path]){
+                [self report:@"The installed game generation is incomplete. Repair it before playing." done:YES];return;
+            }
+            NSURL *root=[support URLByAppendingPathComponent:@"BO2GameFiles.library.partial"];
+            NSURL *marker=[root URLByAppendingPathComponent:BO2InstallIncompleteMarker];
+            NSError *generationError=nil;
+            NSData *expectedMarker=InstallGenerationMarker(installed,existing,&generationError);
+            if(!expectedMarker){[self report:generationError.localizedDescription done:YES];return;}
+            BOOL resumable=[[NSData dataWithContentsOfURL:marker] isEqual:expectedMarker];
+            if([fm fileExistsAtPath:root.path] && !resumable && ![fm removeItemAtURL:root error:&generationError]){
+                [self report:generationError.localizedDescription done:YES];return;
+            }
+            if(!resumable){
+                BOOL prepared=existing
+                    ? [fm copyItemAtURL:installed toURL:root error:&generationError]
+                    : [fm createDirectoryAtURL:root withIntermediateDirectories:YES attributes:nil error:&generationError];
+                if(!prepared || ![expectedMarker writeToURL:marker options:NSDataWritingAtomic error:&generationError]){
+                    [self report:generationError.localizedDescription done:YES];return;
+                }
+            }
             NSUInteger idx=0;
             for(NSDictionary *row in files) { @autoreleasepool {
                 NSString *name=row[@"name"];
@@ -134,7 +187,15 @@ static NSString *FileDigest(NSURL *url) {
                 if(!saved){[self report:[NSString stringWithFormat:@"Could not install %@. Sign in again to resume.",name] done:YES];return;}
             }}
             NSError *error=nil;
-            if(!existing && ![fm moveItemAtURL:root toURL:installed error:&error]){[self report:error.localizedDescription done:YES];return;}
+            if(![fm removeItemAtURL:marker error:&error]){[self report:error.localizedDescription done:YES];return;}
+            BOOL published=existing ? ExchangeInstallGenerations(root,installed,&error)
+                                    : [fm moveItemAtURL:root toURL:installed error:&error];
+            if(!published){
+                if([fm fileExistsAtPath:root.path]) [expectedMarker writeToURL:marker options:NSDataWritingAtomic error:nil];
+                [self report:error.localizedDescription done:YES];return;
+            }
+            // A successful exchange leaves the previous complete generation here.
+            if(existing) [fm removeItemAtURL:root error:nil];
             [self report:@"Game files verified. Choose a mode to play." done:YES];
         });
     }] resume];

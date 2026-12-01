@@ -4,6 +4,7 @@
 #if canImport(UIKit)
 import Foundation
 import UIKit
+import Darwin
 
 /// Downloads the signed-in account's own copy of the game from Steam's content
 /// servers into the app's game folder. Steam issues the depot keys only to an
@@ -12,6 +13,9 @@ import UIKit
 @MainActor
 @objc(BO2GameDownload)
 final class BO2GameDownload: NSObject {
+    private static let incompleteMarkerName = ".bo2-install-incomplete"
+    private static let stagingDirectoryName = "BO2GameFiles.steam.partial"
+
     /// The games whose mode this app was built with. An app built from fewer
     /// executables does not fetch the files of the modes it cannot run.
     private static let apps: [(id: UInt32, name: String)] = {
@@ -60,13 +64,32 @@ final class BO2GameDownload: NSObject {
         let support = try files.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                     appropriateFor: nil, create: true)
         let installed = support.appendingPathComponent("BO2GameFiles", isDirectory: true)
-        let partial = support.appendingPathComponent("BO2GameFiles.partial", isDirectory: true)
+        let partial = support.appendingPathComponent(stagingDirectoryName, isDirectory: true)
         let journals = support.appendingPathComponent("BO2GameFiles.download", isDirectory: true)
-        // An existing install is checked and repaired in place; a first
-        // download only becomes the game folder once every part is there.
         let existing = files.fileExists(atPath: installed.path)
-        let target = existing ? installed : partial
-        try files.createDirectory(at: target, withIntermediateDirectories: true)
+        let installedMarker = installed.appendingPathComponent(incompleteMarkerName)
+        guard !files.fileExists(atPath: installedMarker.path) else {
+            throw SteamError.chunkDownloadFailed("The installed game generation is incomplete.")
+        }
+
+        // Every download, including a repair, mutates only a resumable staging
+        // generation. The published generation remains byte-for-byte unchanged
+        // until all selected apps have completed.
+        let marker = partial.appendingPathComponent(incompleteMarkerName)
+        let expectedMarker = try generationMarker(for: installed, existing: existing)
+        let resumable = (try? Data(contentsOf: marker)) == expectedMarker
+        if files.fileExists(atPath: partial.path), !resumable {
+            try files.removeItem(at: partial)
+        }
+        if !resumable {
+            try? files.removeItem(at: journals)
+            if existing {
+                try files.copyItem(at: installed, to: partial)
+            } else {
+                try files.createDirectory(at: partial, withIntermediateDirectories: true)
+            }
+            try expectedMarker.write(to: marker, options: .atomic)
+        }
 
         status("Connecting to Steam…")
         let session = BO2SteamServices.shared.session
@@ -81,7 +104,7 @@ final class BO2GameDownload: NSObject {
             status("Reading \(label) from Steam…")
             guard let info = try await fetcher.fetchInstallInfo(appID: app.id) else { continue }
             do {
-                try await downloader.install(info, into: target, journals: journals,
+                try await downloader.install(info, into: partial, journals: journals,
                     ownedDepots: { try? await fetcher.ownedDepotIDs() },
                     progress: { progress in
                         switch progress.phase {
@@ -102,8 +125,53 @@ final class BO2GameDownload: NSObject {
             }
         }
         guard done > 0 else { throw refused ?? SteamError.depotNotFound(apps[0].id) }
-        if !existing { try files.moveItem(at: partial, to: installed) }
+        try Task.checkCancellation()
+
+        // Removing the marker is the final staging mutation. Directory exchange
+        // is one filesystem operation, so a failure or process interruption can
+        // expose either complete generation but never the partially repaired one.
+        try files.removeItem(at: marker)
+        do {
+            if existing {
+                try exchange(partial, installed)
+                // After the exchange, partial contains the previous complete generation.
+                try? files.removeItem(at: partial)
+            } else {
+                try files.moveItem(at: partial, to: installed)
+            }
+        } catch {
+            if files.fileExists(atPath: partial.path) {
+                try? expectedMarker.write(to: marker, options: .atomic)
+            }
+            throw error
+        }
         try? files.removeItem(at: journals)
+    }
+
+    private static func exchange(_ staged: URL, _ installed: URL) throws {
+        let result = staged.path.withCString { stagedPath in
+            installed.path.withCString { installedPath in
+                renameatx_np(AT_FDCWD, stagedPath, AT_FDCWD, installedPath, UInt32(RENAME_SWAP))
+            }
+        }
+        guard result == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [
+                NSLocalizedDescriptionKey: "Could not publish the verified game generation."
+            ])
+        }
+    }
+
+    private static func generationMarker(for installed: URL, existing: Bool) throws -> Data {
+        guard existing else { return Data("install\n".utf8) }
+        var information = stat()
+        guard stat(installed.path, &information) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [
+                NSLocalizedDescriptionKey: "Could not identify the installed game generation."
+            ])
+        }
+        // Binding resumable work to the published directory inode prevents a
+        // staging tree based on an older generation from replacing a newer one.
+        return Data("repair:\(information.st_dev):\(information.st_ino)\n".utf8)
     }
 }
 #endif

@@ -13,6 +13,131 @@ import Foundation
 import zlib
 import CommonCrypto
 
+/// Streams content responses into a bounded buffer. URLSession's data delegate
+/// receives body fragments as they arrive, allowing a hostile response to be
+/// cancelled before Foundation materializes the complete body.
+private final class BoundedContentHTTPClient: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+
+    private struct Transfer {
+        var data = Data()
+        let maximumBytes: Int
+        var failure: Error?
+        var receivedResponse = false
+        let continuation: CheckedContinuation<Data, Error>
+
+        init(maximumBytes: Int, continuation: CheckedContinuation<Data, Error>) {
+            self.maximumBytes = maximumBytes
+            self.continuation = continuation
+        }
+    }
+
+    private let lock = NSLock()
+    private var transfers: [Int: Transfer] = [:]
+    private lazy var session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 300
+        config.httpMaximumConnectionsPerHost = 8
+        return URLSession(configuration: config, delegate: self, delegateQueue: nil)
+    }()
+
+    func data(from url: URL, maximumBytes: Int) async throws -> Data {
+        guard maximumBytes > 0 else {
+            throw SteamError.chunkDownloadFailed("Invalid content response limit.")
+        }
+        let task = session.dataTask(with: url)
+        return try await withTaskCancellationHandler(operation: {
+            try await withCheckedThrowingContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                lock.lock()
+                transfers[task.taskIdentifier] = Transfer(maximumBytes: maximumBytes,
+                                                          continuation: continuation)
+                lock.unlock()
+                task.resume()
+            }
+        }, onCancel: {
+            task.cancel()
+        })
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        var disposition: URLSession.ResponseDisposition = .allow
+        lock.lock()
+        if var transfer = transfers[dataTask.taskIdentifier] {
+            transfer.receivedResponse = true
+            if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+                let declared = response.expectedContentLength
+                if declared > Int64(transfer.maximumBytes) {
+                    transfer.failure = SteamError.chunkDownloadFailed("Content response exceeds the byte limit.")
+                    disposition = .cancel
+                } else if declared > 0 {
+                    transfer.data.reserveCapacity(Int(declared))
+                }
+            } else {
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                transfer.failure = SteamError.chunkDownloadFailed("Content server returned HTTP \(status).")
+                disposition = .cancel
+            }
+            transfers[dataTask.taskIdentifier] = transfer
+        } else {
+            disposition = .cancel
+        }
+        lock.unlock()
+        completionHandler(disposition)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        var cancel = false
+        lock.lock()
+        if var transfer = transfers[dataTask.taskIdentifier], transfer.failure == nil {
+            if data.count > transfer.maximumBytes - transfer.data.count {
+                transfer.failure = SteamError.chunkDownloadFailed("Content response exceeds the byte limit.")
+                cancel = true
+            } else {
+                transfer.data.append(data)
+            }
+            transfers[dataTask.taskIdentifier] = transfer
+        }
+        lock.unlock()
+        if cancel { dataTask.cancel() }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        let transfer = transfers.removeValue(forKey: task.taskIdentifier)
+        lock.unlock()
+        guard let transfer else { return }
+
+        if let failure = transfer.failure {
+            transfer.continuation.resume(throwing: failure)
+        } else if let error {
+            let failure = error as NSError
+            if failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled {
+                transfer.continuation.resume(throwing: CancellationError())
+            } else {
+                transfer.continuation.resume(throwing: error)
+            }
+        } else if !transfer.receivedResponse {
+            transfer.continuation.resume(throwing: SteamError.chunkDownloadFailed("Content server returned no response."))
+        } else {
+            transfer.continuation.resume(returning: transfer.data)
+        }
+    }
+}
+
 /// Progress for one application install, across all of its depots.
 struct SteamDownloadProgress: Equatable, Sendable {
     enum Phase: String, Sendable { case preparing, downloading, finishing }
@@ -55,16 +180,9 @@ final class DepotDownloader {
     private let maxConcurrentChunks = 8
     private let attemptsPerChunk = 5
     private let hostPoolSize = 6
+    private nonisolated static let maximumContentDirectoryBytes = 1024 * 1024
 
-    private nonisolated static let http: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        config.urlCache = nil
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 300
-        config.httpMaximumConnectionsPerHost = 8
-        return URLSession(configuration: config)
-    }()
+    private nonisolated static let http = BoundedContentHTTPClient()
 
     /// Replaces the content server directory (host tests only): the servers
     /// to fetch from, as `https://host` or `http://host:port` URLs.
@@ -172,12 +290,14 @@ final class DepotDownloader {
                 func enqueue() {
                     guard next < work.count else { return }
                     let item = work[next]; next += 1
-                    let chunk = plan.manifest.files[item.file].chunks[item.chunk]
+                    let file = plan.manifest.files[item.file]
+                    let chunk = file.chunks[item.chunk]
                     let path = paths[item.file]
                     let verify = existing[item.file]
                     group.addTask {
                         if verify, Self.chunkAlreadyPresent(chunk, path: path) { return (item.key, UInt64(chunk.compressedSize)) }
-                        try await Self.fetchChunk(chunk, plan: plan, path: path, attempts: attempts, seed: item.file &+ item.chunk)
+                        try await Self.fetchChunk(chunk, fileSize: file.size, plan: plan, path: path,
+                                                  attempts: attempts, seed: item.file &+ item.chunk)
                         return (item.key, UInt64(chunk.compressedSize))
                     }
                 }
@@ -277,23 +397,28 @@ final class DepotDownloader {
                 try sizeFile(url.path, to: file.size)
                 paths.append(url.path)
                 result.fileCount += 1
-                result.totalUncompressed += file.size
+                try addManifestSize(file.size, to: &result.totalUncompressed)
                 var pendingBytes: UInt64 = 0
                 for (chunkIndex, chunk) in file.chunks.enumerated() {
                     let item = WorkItem(file: fileIndex, chunk: chunkIndex)
-                    result.totalBytes += UInt64(chunk.compressedSize)
-                    if done.contains(item.key) {
-                        result.doneBytes += UInt64(chunk.compressedSize)
+                    try addManifestSize(UInt64(chunk.compressedSize), to: &result.totalBytes)
+                    // A journal records that pwrite returned, not that bytes
+                    // survived a process interruption. Trust it only after the
+                    // staged bytes still match the manifest's chunk digest.
+                    if done.contains(item.key), hadContent,
+                       chunkAlreadyPresent(chunk, path: url.path) {
+                        try addManifestSize(UInt64(chunk.compressedSize), to: &result.doneBytes)
                     } else {
                         pending.append(item)
-                        pendingBytes += UInt64(chunk.uncompressedSize)
+                        try addManifestSize(UInt64(chunk.uncompressedSize), to: &pendingBytes)
                     }
                 }
                 // Space already allocated to an existing file is reused; only
                 // its growth needs new space (sparse new files need all of it).
                 let beforeSize = hadContent ? UInt64(before.st_size) : 0
-                result.remainingUncompressed += hadContent
+                let additional = hadContent
                     ? (file.size > beforeSize ? file.size - beforeSize : 0) : pendingBytes
+                try addManifestSize(additional, to: &result.remainingUncompressed)
             }
             result.paths.append(paths)
             result.existing.append(existing)
@@ -303,15 +428,24 @@ final class DepotDownloader {
         return result
     }
 
+    private nonisolated static func addManifestSize(_ value: UInt64, to total: inout UInt64) throws {
+        let (sum, overflow) = total.addingReportingOverflow(value)
+        guard !overflow else { throw SteamError.manifestFetchFailed("Manifest sizes overflow") }
+        total = sum
+    }
+
     /// Create or resize a file to its manifest length. Existing bytes below
     /// that length are kept so resumed and updated installs reuse them.
     private nonisolated static func sizeFile(_ path: String, to size: UInt64) throws {
+        guard let fileSize = off_t(exactly: size) else {
+            throw SteamError.manifestFetchFailed("File size is not representable")
+        }
         let fd = open(path, O_WRONLY | O_CREAT, 0o644)
         guard fd >= 0 else { throw SteamError.chunkDownloadFailed("Cannot create a game file (errno \(errno)).") }
         defer { close(fd) }
         var info = stat()
-        if fstat(fd, &info) == 0, UInt64(info.st_size) == size { return }
-        guard ftruncate(fd, off_t(size)) == 0 else {
+        if fstat(fd, &info) == 0, info.st_size >= 0, UInt64(info.st_size) == size { return }
+        guard ftruncate(fd, fileSize) == 0 else {
             throw SteamError.chunkDownloadFailed("Cannot size a game file (errno \(errno)).")
         }
     }
@@ -324,20 +458,27 @@ final class DepotDownloader {
     private nonisolated static func chunkAlreadyPresent(_ chunk: DepotManifest.ChunkEntry, path: String) -> Bool {
         let length = Int(chunk.uncompressedSize)
         guard chunk.sha.count == Int(CC_SHA1_DIGEST_LENGTH), length > 0,
-              length <= ContentDecryptor.maximumChunkBytes else { return false }
+              length <= ContentDecryptor.maximumChunkBytes,
+              let fileOffset = off_t(exactly: chunk.offset) else { return false }
         let fd = open(path, O_RDONLY)
         guard fd >= 0 else { return false }
         defer { close(fd) }
         var buffer = [UInt8](repeating: 0, count: length)
-        let read = buffer.withUnsafeMutableBytes { pread(fd, $0.baseAddress, length, off_t(chunk.offset)) }
+        let read = buffer.withUnsafeMutableBytes { pread(fd, $0.baseAddress, length, fileOffset) }
         guard read == length else { return false }
         var digest = [UInt8](repeating: 0, count: Int(CC_SHA1_DIGEST_LENGTH))
         _ = CC_SHA1(buffer, CC_LONG(length), &digest)
         return Data(digest) == chunk.sha
     }
 
-    private nonisolated static func fetchChunk(_ chunk: DepotManifest.ChunkEntry, plan: DepotPlan,
+    private nonisolated static func fetchChunk(_ chunk: DepotManifest.ChunkEntry, fileSize: UInt64, plan: DepotPlan,
                                                path: String, attempts: Int, seed: Int) async throws {
+        guard chunk.uncompressedSize > 0,
+              chunk.uncompressedSize <= UInt32(ContentDecryptor.maximumChunkBytes),
+              chunk.compressedSize > 0,
+              chunk.compressedSize <= UInt32(ContentDecryptor.maximumCompressedChunkBytes) else {
+            throw SteamError.chunkDownloadFailed("Manifest chunk sizes exceed the resource limits.")
+        }
         var lastError: Error = SteamError.chunkDownloadFailed("No content server responded.")
         for attempt in 0..<max(1, attempts) {
             try Task.checkCancellation()
@@ -346,12 +487,15 @@ final class DepotDownloader {
             let host = order[attempt % order.count]
             let url = "\(host)/depot/\(plan.depotID)/chunk/\(chunk.shaHex)\(plan.auth[host] ?? "")"
             do {
-                let encrypted = try await download(url)
+                let encrypted = try await download(url, maximumBytes: ContentDecryptor.maximumEncryptedChunkBytes)
                 let data = try ContentDecryptor.processChunk(encryptedData: encrypted, depotKey: plan.key,
                                                              expectedCRC: chunk.crc,
                                                              expectedSize: Int(chunk.uncompressedSize))
                 guard data.count == Int(chunk.uncompressedSize) else { throw SteamError.checksumMismatch }
-                try write(data, to: path, offset: chunk.offset)
+                var digest = [UInt8](repeating: 0, count: Int(CC_SHA1_DIGEST_LENGTH))
+                data.withUnsafeBytes { _ = CC_SHA1($0.baseAddress, CC_LONG(data.count), &digest) }
+                guard Data(digest) == chunk.sha else { throw SteamError.checksumMismatch }
+                try write(data, to: path, offset: chunk.offset, fileSize: fileSize)
                 plan.health.recordSuccess(host)
                 return
             } catch is CancellationError {
@@ -374,27 +518,55 @@ final class DepotDownloader {
         return "other"
     }
 
-    private nonisolated static func write(_ data: Data, to path: String, offset: UInt64) throws {
+    private nonisolated static func write(_ data: Data, to path: String, offset: UInt64, fileSize: UInt64) throws {
+        guard let dataLength = UInt64(exactly: data.count) else {
+            throw SteamError.chunkDownloadFailed("Invalid chunk length.")
+        }
+        let (end, extentOverflow) = offset.addingReportingOverflow(dataLength)
+        guard !extentOverflow, end <= fileSize, off_t(exactly: end) != nil,
+              let fileOffset = off_t(exactly: offset) else {
+            throw SteamError.chunkDownloadFailed("Invalid chunk extent.")
+        }
         let fd = open(path, O_WRONLY)
         guard fd >= 0 else { throw SteamError.chunkDownloadFailed("Cannot open a game file (errno \(errno)).") }
         defer { close(fd) }
         try data.withUnsafeBytes { raw in
             var written = 0
             while written < raw.count {
-                let n = pwrite(fd, raw.baseAddress! + written, raw.count - written, off_t(offset) + off_t(written))
+                guard let delta = off_t(exactly: written) else {
+                    throw SteamError.chunkDownloadFailed("Invalid chunk extent.")
+                }
+                let (position, positionOverflow) = fileOffset.addingReportingOverflow(delta)
+                guard !positionOverflow else {
+                    throw SteamError.chunkDownloadFailed("Invalid chunk extent.")
+                }
+                let n = pwrite(fd, raw.baseAddress! + written, raw.count - written, position)
                 guard n > 0 else { throw SteamError.chunkDownloadFailed("Cannot write a game file (errno \(errno)).") }
                 written += n
             }
         }
     }
 
-    private nonisolated static func download(_ urlString: String) async throws -> Data {
-        guard let url = URL(string: urlString) else { throw SteamError.chunkDownloadFailed("Invalid content URL.") }
-        let (data, response) = try await http.data(from: url)
-        guard let status = (response as? HTTPURLResponse)?.statusCode, (200...299).contains(status) else {
-            throw SteamError.chunkDownloadFailed("Content server returned HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0).")
+    private nonisolated static func download(_ urlString: String, maximumBytes: Int) async throws -> Data {
+        guard let url = URL(string: urlString),
+              let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
+              url.host != nil, url.user == nil, url.password == nil, url.fragment == nil else {
+            throw SteamError.chunkDownloadFailed("Invalid content URL.")
         }
-        return data
+        return try await http.data(from: url, maximumBytes: maximumBytes)
+    }
+
+    private nonisolated static func sameOrigin(_ first: URL, _ second: URL) -> Bool {
+        guard let firstScheme = first.scheme?.lowercased(), let secondScheme = second.scheme?.lowercased(),
+              let firstHost = first.host?.lowercased(), let secondHost = second.host?.lowercased() else { return false }
+        func effectivePort(_ url: URL, scheme: String) -> Int? {
+            if let port = url.port { return port }
+            if scheme == "https" { return 443 }
+            if scheme == "http" { return 80 }
+            return nil
+        }
+        return firstScheme == secondScheme && firstHost == secondHost &&
+            effectivePort(first, scheme: firstScheme) == effectivePort(second, scheme: secondScheme)
     }
 
     // MARK: - Manifest
@@ -408,7 +580,8 @@ final class DepotDownloader {
             let auth = await cdnAuthFragment(depotID: depotID, appID: appID, host: host)
             let code = requestCode == 0 ? "" : "/\(requestCode)"
             do {
-                let raw = try await Self.download("\(host)/depot/\(depotID)/manifest/\(manifestGID)/5\(code)\(auth)")
+                let raw = try await Self.download("\(host)/depot/\(depotID)/manifest/\(manifestGID)/5\(code)\(auth)",
+                                                  maximumBytes: ContentDecryptor.maximumManifestDownloadBytes)
                 return try await Task.detached(priority: .userInitiated) {
                     try Self.parseManifest(raw, depotID: depotID, manifestGID: manifestGID, key: key)
                 }.value
@@ -429,21 +602,35 @@ final class DepotDownloader {
     /// The manifest and the binary manifest bytes it was parsed from (unzipped, decrypted).
     private nonisolated static func parseManifestKeepingPayload(_ raw: Data, depotID: UInt32, manifestGID: UInt64,
                                                                 key: Data) throws -> (DepotManifest, Data) {
+        guard raw.count <= ContentDecryptor.maximumManifestDownloadBytes else {
+            throw SteamError.manifestFetchFailed("Manifest exceeds the byte limit")
+        }
         // Content servers deliver the manifest as a single-entry ZIP.
         let payload = raw.starts(with: [0x50, 0x4B]) ? try unzipSingleFile(raw) : raw
-        if let plain = try? DepotManifest.parse(depotID: depotID, manifestGID: manifestGID, data: payload, depotKey: key),
+        if payload.count <= ContentDecryptor.maximumManifestBytes,
+           let plain = try? DepotManifest.parse(depotID: depotID, manifestGID: manifestGID, data: payload, depotKey: key),
            !plain.files.isEmpty {
             return (plain, payload)
         }
         // Older depots encrypt the whole manifest with the depot key.
         let decrypted = try ContentDecryptor.decryptChunk(encryptedData: payload, depotKey: key)
-        let inflated = (try? ContentDecryptor.decompressChunk(compressedData: decrypted, expectedSize: 0)) ?? decrypted
+        guard decrypted.count <= ContentDecryptor.maximumCompressedManifestBytes else {
+            throw SteamError.manifestFetchFailed("Encrypted manifest exceeds the byte limit")
+        }
+        let inflated = (try? ContentDecryptor.decompressChunk(compressedData: decrypted, expectedSize: 0,
+                                                               maximumOutputSize: ContentDecryptor.maximumManifestBytes)) ?? decrypted
+        guard inflated.count <= ContentDecryptor.maximumManifestBytes else {
+            throw SteamError.manifestFetchFailed("Manifest payload exceeds the byte limit")
+        }
         return (try DepotManifest.parse(depotID: depotID, manifestGID: manifestGID, data: inflated, depotKey: key), inflated)
     }
 
     /// Extract the single deflated entry from a manifest ZIP. No zip lib needed —
     /// parse the local file header and inflate the raw deflate stream.
     nonisolated static func unzipSingleFile(_ data: Data) throws -> Data {
+        guard data.count <= ContentDecryptor.maximumManifestDownloadBytes else {
+            throw SteamError.manifestFetchFailed("Zip manifest exceeds the byte limit")
+        }
         let data = Data(data)  // zero-based indices
         guard data.count > 30,
               data[0] == 0x50, data[1] == 0x4B, data[2] == 0x03, data[3] == 0x04 else {
@@ -457,7 +644,9 @@ final class DepotDownloader {
         let nameLen = u16(26), extraLen = u16(28)
         let start = 30 + nameLen + extraLen
         guard start + compSize <= data.count, method == 0 || method == 8,
-              uncompSize <= ContentDecryptor.maximumChunkBytes * 4 else {
+              compSize <= ContentDecryptor.maximumManifestDownloadBytes,
+              uncompSize <= ContentDecryptor.maximumManifestBytes,
+              method != 0 || compSize == uncompSize else {
             throw SteamError.manifestFetchFailed("Bad zip entry (method \(method))")
         }
         let entry = data.subdata(in: start..<(start + compSize))
@@ -571,10 +760,7 @@ final class DepotDownloader {
             guard let url = URL(string: "https://api.steampowered.com/IContentServerDirectoryService/GetServersForSteamPipe/v1/?cell_id=\(session.cellID)&max_servers=20") else {
                 throw SteamError.chunkDownloadFailed("Bad content directory URL")
             }
-            let (data, response) = try await Self.http.data(from: url)
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                throw SteamError.chunkDownloadFailed("Content directory HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)")
-            }
+            let data = try await Self.http.data(from: url, maximumBytes: Self.maximumContentDirectoryBytes)
             guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let resp = json["response"] as? [String: Any],
                   let servers = resp["servers"] as? [[String: Any]] else {
@@ -587,13 +773,13 @@ final class DepotDownloader {
             var skippedHTTP = 0, skippedOther = 0
             for server in servers {
                 let host = (server["vhost"] as? String) ?? (server["host"] as? String) ?? ""
-                guard Self.usableContentHost(host) else { skippedOther += 1; continue }
+                guard let contentURL = Self.contentURL(for: host) else { skippedOther += 1; continue }
                 switch Self.serverEligibility(server, appID: appID) {
                 case .usable: break
                 case .noHTTPS: skippedHTTP += 1; continue
                 case .other: skippedOther += 1; continue
                 }
-                let entry = "https://\(host)"
+                let entry = contentURL.absoluteString
                 if !hosts.contains(entry) { hosts.append(entry) }
             }
             SteamLog.event("[steam-cdn] offered=\(servers.count) usable=\(hosts.count) skipped-no-https=\(skippedHTTP) skipped-other=\(skippedOther)")
@@ -608,10 +794,34 @@ final class DepotDownloader {
     }
 
     nonisolated static func usableContentHost(_ host: String) -> Bool {
-        guard host.contains("."), !host.contains(" "), !host.contains("/"), !host.contains("*"),
-              !host.contains("lancache"), !host.contains(":") else { return false }
-        return host.hasSuffix(".steamcontent.com") || host.hasSuffix(".akamaized.net") ||
-            host.hasSuffix(".steampipe.steamcontent.com") || host.hasSuffix(".steamstatic.com")
+        guard !host.isEmpty, host.utf8.count <= 253 else { return false }
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count >= 3, labels.allSatisfy({ label in
+            guard !label.isEmpty, label.utf8.count <= 63,
+                  let first = label.utf8.first, let last = label.utf8.last,
+                  first != 45, last != 45 else { return false }
+            return label.utf8.allSatisfy { byte in
+                (48...57).contains(byte) || (65...90).contains(byte) ||
+                    (97...122).contains(byte) || byte == 45
+            }
+        }) else { return false }
+
+        let canonicalHost = host.lowercased()
+        guard !canonicalHost.contains("lancache") else { return false }
+        return canonicalHost.hasSuffix(".steamcontent.com") || canonicalHost.hasSuffix(".akamaized.net") ||
+            canonicalHost.hasSuffix(".steamstatic.com")
+    }
+
+    private nonisolated static func contentURL(for host: String) -> URL? {
+        guard usableContentHost(host) else { return nil }
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = host
+        guard components.user == nil, components.password == nil, components.port == nil,
+              components.query == nil, components.fragment == nil, let url = components.url,
+              url.scheme?.lowercased() == "https", url.host?.lowercased() == host.lowercased(),
+              url.port == nil else { return nil }
+        return url
     }
 
     /// Unified-service GetCDNAuthToken → "?auth=…" query fragment for this
