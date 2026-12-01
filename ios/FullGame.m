@@ -126,10 +126,12 @@ static void ConfigureRuntime(NSString *mode) {
 static NSURL *GameDirectory(NSError **error) {
     NSFileManager *files = NSFileManager.defaultManager;
     NSURL *assets = [NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:@"Game"];
+    BOOL downloaded = NO;
     NSURL *support = [files URLForDirectory:NSApplicationSupportDirectory inDomain:NSUserDomainMask
                            appropriateForURL:nil create:YES error:error];
     if (!support) return nil;
     if (![assets checkResourceIsReachableAndReturnError:nil]) {
+        downloaded = YES;
         assets = [support URLByAppendingPathComponent:@"BO2GameFiles"];
         if (![assets checkResourceIsReachableAndReturnError:nil]) {
             if (error) *error = [NSError errorWithDomain:@"BO2" code:1 userInfo:@{
@@ -137,6 +139,13 @@ static NSURL *GameDirectory(NSError **error) {
             }];
             return nil;
         }
+    }
+    if (downloaded && [files fileExistsAtPath:
+        [assets URLByAppendingPathComponent:BO2InstallIncompleteMarker].path]) {
+        if (error) *error = [NSError errorWithDomain:@"BO2" code:2 userInfo:@{
+            NSLocalizedDescriptionKey:@"The installed game files are incomplete. Repair them before playing."
+        }];
+        return nil;
     }
     NSArray<NSURL *> *entries = [files contentsOfDirectoryAtURL:assets includingPropertiesForKeys:nil options:0 error:error];
     if (!entries) return nil;
@@ -603,12 +612,12 @@ static void EndRunLog(void) {
 }
 - (void)steamDownload {
     if(_installer || _started || _checking || BO2GameDownload.running) return;
-    // Installed files are checked in place and any that differ from Steam's are replaced, so ask first.
+    // A repair is staged separately and replaces the installed generation only after verification.
     NSURL *support=[NSFileManager.defaultManager URLForDirectory:NSApplicationSupportDirectory inDomain:NSUserDomainMask
                                               appropriateForURL:nil create:NO error:nil];
     if(![[support URLByAppendingPathComponent:@"BO2GameFiles"] checkResourceIsReachableAndReturnError:nil]){ [self beginSteamDownload]; return; }
     UIAlertController *ask=[UIAlertController alertControllerWithTitle:@"Check game files with Steam?"
-        message:@"Game files are already installed. Any file that differs from Steam's copy will be downloaded again and replaced."
+        message:@"Game files are already installed. Differences will be repaired safely before the installed copy is replaced."
         preferredStyle:UIAlertControllerStyleAlert];
     [ask addAction:[UIAlertAction actionWithTitle:@"Check and Repair" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){ [self beginSteamDownload]; }]];
     [ask addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];

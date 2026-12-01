@@ -282,7 +282,11 @@ final class DepotDownloader {
                 for (chunkIndex, chunk) in file.chunks.enumerated() {
                     let item = WorkItem(file: fileIndex, chunk: chunkIndex)
                     result.totalBytes += UInt64(chunk.compressedSize)
-                    if done.contains(item.key) {
+                    // A journal records that pwrite returned, not that bytes
+                    // survived a process interruption. Trust it only after the
+                    // staged bytes still match the manifest's chunk digest.
+                    if done.contains(item.key), hadContent,
+                       chunkAlreadyPresent(chunk, path: url.path) {
                         result.doneBytes += UInt64(chunk.compressedSize)
                     } else {
                         pending.append(item)
@@ -351,6 +355,9 @@ final class DepotDownloader {
                                                              expectedCRC: chunk.crc,
                                                              expectedSize: Int(chunk.uncompressedSize))
                 guard data.count == Int(chunk.uncompressedSize) else { throw SteamError.checksumMismatch }
+                var digest = [UInt8](repeating: 0, count: Int(CC_SHA1_DIGEST_LENGTH))
+                data.withUnsafeBytes { _ = CC_SHA1($0.baseAddress, CC_LONG(data.count), &digest) }
+                guard Data(digest) == chunk.sha else { throw SteamError.checksumMismatch }
                 try write(data, to: path, offset: chunk.offset)
                 plan.health.recordSuccess(host)
                 return
