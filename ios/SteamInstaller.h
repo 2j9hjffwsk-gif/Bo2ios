@@ -79,9 +79,11 @@ static NSString *FileDigest(NSURL *url) {
 }
 - (void)begin {
     NSString *origin = [NSBundle.mainBundle objectForInfoDictionaryKey:@"GameLibraryOrigin"];
+    NSString *pairingToken = [NSBundle.mainBundle objectForInfoDictionaryKey:@"GameLibraryToken"];
     NSURLComponents *url = [origin isKindOfClass:NSString.class] ? [NSURLComponents componentsWithString:origin] : nil;
     if (![url.scheme.lowercaseString isEqualToString:@"https"] || !url.host.length || url.user || url.password ||
-        url.query || url.fragment || (url.path.length && ![url.path isEqualToString:@"/"])) {
+        url.query || url.fragment || (url.path.length && ![url.path isEqualToString:@"/"]) ||
+        ![pairingToken isKindOfClass:NSString.class] || pairingToken.length != 43) {
         [self report:@"Configure an HTTPS game library origin to use Steam installation." done:YES];
         return;
     }
@@ -93,6 +95,7 @@ static NSString *FileDigest(NSURL *url) {
     unsigned char hash[CC_SHA256_DIGEST_LENGTH];CC_SHA256(bytes.bytes,(CC_LONG)bytes.length,hash);
     [self report:@"Connecting to your private game library…" done:NO];
     NSMutableURLRequest *setup=[self request:[@"/login-url?challenge=" stringByAppendingString:HexDigest(hash)] token:nil];
+    [setup setValue:pairingToken forHTTPHeaderField:@"X-BO2-Library-Token"];
     setup.timeoutInterval=10;
     [[self.session dataTaskWithRequest:setup completionHandler:^(NSData *data,NSURLResponse *response,NSError *failure){
         NSDictionary *json=data?[NSJSONSerialization JSONObjectWithData:data options:0 error:nil]:nil;

@@ -64,10 +64,13 @@ Stage only game files in a private directory named `steam-library`, next to the 
 
 ```sh
 python3 ios/index_library.py "$PRIVATE/steam-library" "$PRIVATE/steam-index.json"
-python3 ios/steam_install_server.py "$PRIVATE" "$TAILNET_HTTPS_ORIGIN" --port 8080
+python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > "$PRIVATE/library-token"
+chmod 600 "$PRIVATE/library-token"
+python3 ios/steam_install_server.py "$PRIVATE" "$TAILNET_HTTPS_ORIGIN" \
+    --pairing-token-file "$PRIVATE/library-token" --port 8080
 ```
 
-Expose the loopback service through the supplied tailnet HTTPS origin and pass the same origin to the packager with `--library-origin`. The service validates Steam OpenID sign-in against the account in the private receipt. The phone verifies each downloaded file against the supplied manifest.
+Expose the loopback service through the supplied tailnet HTTPS origin and pass the same origin and pairing token to the packager with `LIBRARY_ORIGIN="$TAILNET_HTTPS_ORIGIN" LIBRARY_TOKEN="$PRIVATE/library-token"`. The service requires the paired app credential before allocating Steam login state, then validates Steam OpenID sign-in against the account in the private receipt. The phone verifies each downloaded file against the supplied manifest.
 
 The Metal library compiler takes separately provided shader source files. The archive assembler takes a locally signed application shell and a private game ZIP, then verifies each file against the app's resource seal. Each tool accepts `--help`.
 

@@ -30,6 +30,7 @@
 #   TEAM         your Apple team. Leave unset for an unsigned IPA to sign with SideStore or a signing service.
 #   GAME_ZIP     a ZIP of your game folder to put inside the app. Without it the app starts with no game files.
 #   LIBRARY_ORIGIN  HTTPS origin of your private library installer (docs/PRIVATE-SERVERS.md), for use without GAME_ZIP
+#   LIBRARY_TOKEN   pairing token file for LIBRARY_ORIGIN; pass the same file to steam_install_server.py
 #   ONLINE       1 (default) links the Steam network transport into Multiplayer and Zombies; 0 leaves it out
 #   PRIVATE_SERVER  1 (default) links the LAN-mode server transport into Zombies, and into Multiplayer
 #                when PLUTO_LUA_ZIP is set; 0 leaves it out
@@ -202,7 +203,13 @@ stage_package() {
   options=""
   [ -n "${TEAM:-}" ] && options="--team $TEAM" || options="--unsigned"
   [ -n "${GAME_ZIP:-}" ] || options="$options --shell-only"
-  [ -z "${LIBRARY_ORIGIN:-}" ] || options="$options --library-origin $LIBRARY_ORIGIN"
+  if [ -n "${LIBRARY_ORIGIN:-}" ]; then
+    [ -n "${LIBRARY_TOKEN:-}" ] || die "set LIBRARY_TOKEN with LIBRARY_ORIGIN"
+    [ -f "$LIBRARY_TOKEN" ] || die "LIBRARY_TOKEN does not name a file"
+    options="$options --library-origin $LIBRARY_ORIGIN --library-token-file $LIBRARY_TOKEN"
+  elif [ -n "${LIBRARY_TOKEN:-}" ]; then
+    die "set LIBRARY_ORIGIN with LIBRARY_TOKEN"
+  fi
   [ -z "${SERVER_IP:-}" ] || options="$options --private-server $SERVER_IP"
   [ -z "${RECEIPT:-}" ] || options="$options --receipt $RECEIPT"
   # shellcheck disable=SC2086

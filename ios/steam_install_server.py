@@ -66,6 +66,10 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path)
         args = scalar(parse_qs(path.query))
         if path.path in ("/login", "/login-url"):
+            token = self.headers.get("X-BO2-Library-Token", "")
+            if (not re.fullmatch(r"[A-Za-z0-9_-]{43}", token)
+                    or not secrets.compare_digest(token, PAIRING_TOKEN)):
+                return self.send_error(401)
             challenge = args["challenge"]
             if not re.fullmatch("[0-9a-f]{64}", challenge):
                 raise ValueError()
@@ -151,10 +155,14 @@ if __name__ == "__main__":
     p.add_argument("root", type=Path)
     p.add_argument("origin")
     p.add_argument("--port", type=int, default=8080)
+    p.add_argument("--pairing-token-file", type=Path, required=True)
     args = p.parse_args()
     ORIGIN = args.origin.rstrip("/")
     if not re.fullmatch(r"https://[A-Za-z0-9.-]+\.ts\.net(?::\d+)?", ORIGIN):
         p.error("tailnet HTTPS origin required")
+    PAIRING_TOKEN = args.pairing_token_file.read_text().strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", PAIRING_TOKEN):
+        p.error("pairing token must be one token_urlsafe(32) value")
     GAME = (args.root/"steam-library").resolve(strict=True)
     receipt = plistlib.loads((args.root/"SteamOwnership.plist").read_bytes())
     OWNER = receipt["account"]
